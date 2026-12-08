@@ -47,7 +47,13 @@ function AgentNodeImpl({ data, selected }: NodeProps<AgentNodeData>) {
   const isWiringCandidate =
     Boolean(wiringDrag) &&
     !isWiringSource &&
-    agentNodeContext.canAcceptDependency(wiringDrag?.sourceId ?? "", node.id);
+    (wiringDrag?.intent.kind === "attach"
+      ? agentNodeContext.canAcceptBinding(
+          wiringDrag.intent.entryKind,
+          wiringDrag.intent.entryId,
+          node.id,
+        )
+      : agentNodeContext.canAcceptDependency(wiringDrag?.sourceId ?? "", node.id));
   const meta = stateMeta(node.state);
   const motion = useNodeMotionProps(node.id);
   const settle = useStateSettle(node.state);
@@ -563,6 +569,12 @@ export type AgentNodeContext = {
   canCreateVirtual: boolean;
   canMutateNode: (nodeId: string) => boolean;
   canAcceptDependency: (sourceNodeId: string, targetNodeId: string) => boolean;
+  /** Whether a principle/skill wire pulled from a context card may land here. */
+  canAcceptBinding: (
+    entryKind: "principle" | "skill",
+    entryId: string,
+    targetNodeId: string,
+  ) => boolean;
   canPromoteVirtual: boolean;
   canDequeue: boolean;
   isManualPlanspace: (planspaceId: string | null | undefined) => boolean;
@@ -585,6 +597,7 @@ let agentNodeContext: AgentNodeContext = {
   canCreateVirtual: false,
   canMutateNode: () => false,
   canAcceptDependency: () => false,
+  canAcceptBinding: () => false,
   canPromoteVirtual: false,
   canDequeue: false,
   isManualPlanspace: () => false,

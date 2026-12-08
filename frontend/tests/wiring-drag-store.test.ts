@@ -51,6 +51,7 @@ function counters() {
   assert.deepEqual(getWiringDragSnapshot(), {
     sourceId: "src",
     origin: { x: 10, y: 20 },
+    intent: { kind: "dependency" },
   });
   assert.deepEqual(getWiringPointer(), { x: 10, y: 20 });
   assert.equal(counts.drag, 1, "existence changed once");
@@ -103,6 +104,29 @@ function counters() {
   startWiringDrag("b", { x: 3, y: 3 });
   assert.equal(getWiringHoverTargetId(), null);
   assert.equal(getWiringDragSnapshot()?.sourceId, "b");
+  endWiringDrag();
+}
+
+/* An attach wire carries what it would bind, so tiles and the canvas read the
+ * meaning from the drag instead of guessing it from the source id. */
+{
+  startWiringDrag("ctx:contextspace::principle::p/CONTEXT.md", { x: 0, y: 0 }, {
+    kind: "attach",
+    entryKind: "principle",
+    entryId: "principles.tdd",
+  });
+  assert.deepEqual(getWiringDragSnapshot()?.intent, {
+    kind: "attach",
+    entryKind: "principle",
+    entryId: "principles.tdd",
+  });
+  endWiringDrag();
+  startWiringDrag("src", { x: 0, y: 0 });
+  assert.deepEqual(
+    getWiringDragSnapshot()?.intent,
+    { kind: "dependency" },
+    "a later dependency wire does not inherit the previous intent",
+  );
   endWiringDrag();
 }
 

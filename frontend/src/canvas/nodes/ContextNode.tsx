@@ -1,6 +1,9 @@
-import { memo } from "react";
+import { memo, useCallback, useSyncExternalStore } from "react";
 import { Handle, Position, type NodeProps } from "reactflow";
 import type { ContextNodeData } from "../layout";
+import { useLongPressWiring } from "../useLongPressWiring";
+import { startWiringDrag, useWiringDrag } from "../wiringDragStore";
+import { normalizeContextEntryId } from "../contextWiring";
 
 /**
  * Context card: a "layered/stacked" card. Lives above the timeline lane.
@@ -10,7 +13,7 @@ import type { ContextNodeData } from "../layout";
  * canvas (auto-attached dependencies fold into their root's tile), so a skill
  * renders as a single flat card with an attachment-count badge.
  */
-function ContextNodeImpl({ data, selected }: NodeProps<ContextNodeData>) {
+function ContextNodeImpl({ id, data, selected }: NodeProps<ContextNodeData>) {
   const {
     filename,
     scope,
@@ -25,6 +28,14 @@ function ContextNodeImpl({ data, selected }: NodeProps<ContextNodeData>) {
   const isProject = scope === "project-root";
   const isPrinciple = kind === "principle";
   const isSkill = kind === "skill";
+  const bindEntryId =
+    isPrinciple || isSkill
+      ? normalizeContextEntryId(isSkill ? "skill" : "principle", data.plugId)
+      : null;
+  const bindingEnabled = useContextBindingEnabled();
+  const bindable = Boolean(bindEntryId) && bindingEnabled;
+  const wiringDrag = useWiringDrag();
+  const isWiringSource = wiringDrag?.sourceId === id;
   const displayName = (isPrinciple || isSkill) && title ? title : filename;
   const loadedCount = loadedByNodeIds.length;
   const attachedCount = attachedSkills?.length ?? 0;
@@ -50,8 +61,10 @@ function ContextNodeImpl({ data, selected }: NodeProps<ContextNodeData>) {
       <div
         title={tooltipLines.join("\n")}
         className={
-          "relative w-[160px] select-none transition " +
-          (selected
+          "group relative w-[160px] select-none transition " +
+          (isWiringSource
+            ? "rounded-md ring-2 ring-brand/60 ring-offset-2 ring-offset-surface-sunken"
+            : selected
             ? "rounded-md ring-2 ring-brand ring-offset-2 ring-offset-surface-sunken"
             : "rounded-md hover:ring-2 hover:ring-state-review/35 hover:ring-offset-2 hover:ring-offset-surface-sunken")
         }
@@ -92,6 +105,14 @@ function ContextNodeImpl({ data, selected }: NodeProps<ContextNodeData>) {
           </div>
         </div>
 
+        {bindable && bindEntryId && (
+          <BindButton
+            tileId={id}
+            entryKind="skill"
+            entryId={bindEntryId}
+          />
+        )}
+
         {/* Read (loads) exits from the left. */}
         <Handle
           type="source"
@@ -107,9 +128,11 @@ function ContextNodeImpl({ data, selected }: NodeProps<ContextNodeData>) {
     <div
       title={tooltipLines.join("\n")}
       className={
-        "relative select-none transition " +
+        "group relative select-none transition " +
         (isProject ? "w-[220px] " : "w-[160px] ") +
-        (selected
+        (isWiringSource
+          ? "rounded-md ring-2 ring-brand/60 ring-offset-2 ring-offset-surface-sunken"
+          : selected
           ? "rounded-md ring-2 ring-brand ring-offset-2 ring-offset-surface-sunken"
           : "rounded-md hover:ring-2 hover:ring-line-strong/45 hover:ring-offset-2 hover:ring-offset-surface-sunken")
       }
@@ -156,6 +179,14 @@ function ContextNodeImpl({ data, selected }: NodeProps<ContextNodeData>) {
         </div>
       </div>
 
+      {bindable && bindEntryId && isPrinciple && (
+        <BindButton
+          tileId={id}
+          entryKind="principle"
+          entryId={bindEntryId}
+        />
+      )}
+
       {/* Read (loads) exits from the left. */}
       <Handle
         type="source"
@@ -168,6 +199,96 @@ function ContextNodeImpl({ data, selected }: NodeProps<ContextNodeData>) {
 }
 
 export const ContextNode = memo(ContextNodeImpl);
+
+/* Whether this viewer may bind library entries at all (false when read-only).
+ * A tiny external store rather than a field on every tile's `data`: the flag is
+ * viewer state, not layout, and memoized tiles still re-render when it flips. */
+let canBindContext = false;
+const canBindListeners = new Set<() => void>();
+
+export function setContextBindingEnabled(enabled: boolean): void {
+  if (canBindContext === enabled) return;
+  canBindContext = enabled;
+  for (const listener of canBindListeners) listener();
+}
+
+function useContextBindingEnabled(): boolean {
+  return useSyncExternalStore(
+    (listener) => {
+      canBindListeners.add(listener);
+      return () => canBindListeners.delete(listener);
+    },
+    () => canBindContext,
+    () => canBindContext,
+  );
+}
+
+/* The bind handle on a principle or skill card.
+ *
+ * Holding it pulls out the same wire the dependency button does; releasing on
+ * an editable virtual appends this entry to that node's pending selections.
+ * It sits on the card's bottom edge because context cards live above the agent
+ * row, so the wire naturally heads down toward its target. There is no click
+ * meaning — a plain click is swallowed so it neither selects nor drags. */
+function BindButton({
+  tileId,
+  entryKind,
+  entryId,
+}: {
+  tileId: string;
+  entryKind: "principle" | "skill";
+  entryId: string;
+}) {
+  const onBegin = useCallback(
+    (origin: { x: number; y: number }) => {
+      startWiringDrag(tileId, origin, { kind: "attach", entryKind, entryId });
+    },
+    [entryId, entryKind, tileId],
+  );
+  const longPress = useLongPressWiring({ enabled: true, onBegin });
+  const label =
+    entryKind === "skill"
+      ? "长按拖到节点上，绑定这个 skill"
+      : "长按拖到节点上，绑定这条 principle";
+  return (
+    <button
+      type="button"
+      onClick={(event) => event.stopPropagation()}
+      onClickCapture={longPress.onClickCapture}
+      onPointerDown={longPress.onPointerDown}
+      onMouseDown={(event) => event.stopPropagation()}
+      title={label}
+      aria-label={label}
+      className={
+        "nodrag absolute -bottom-3 left-1/2 z-20 inline-flex h-6 w-6 -translate-x-1/2 cursor-crosshair items-center justify-center rounded-full border bg-surface-raised shadow-card transition " +
+        "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 " +
+        (entryKind === "skill"
+          ? "border-state-review/50 text-state-review hover:border-state-review hover:bg-state-review-soft"
+          : "border-brand/45 text-brand hover:border-brand hover:bg-brand-soft")
+      }
+    >
+      <LinkGlyph />
+    </button>
+  );
+}
+
+function LinkGlyph() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className="h-3 w-3"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M10 13a5 5 0 0 0 7.07 0l2.83-2.83a5 5 0 0 0-7.07-7.07L11.5 4.43" />
+      <path d="M14 11a5 5 0 0 0-7.07 0L4.1 13.83a5 5 0 0 0 7.07 7.07l1.33-1.33" />
+    </svg>
+  );
+}
 
 function BoltGlyph() {
   return (

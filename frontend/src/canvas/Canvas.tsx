@@ -92,7 +92,10 @@ import {
   endWiringDrag,
   moveWiringPointer,
   useWiringDrag,
+  type WiringDrag,
 } from "./wiringDragStore";
+import { canBindContextToNode, type ContextEntryKind } from "./contextWiring";
+import { setContextBindingEnabled } from "./nodes/ContextNode";
 import { ErrorTerminalNode } from "./nodes/ErrorTerminalNode";
 import { ArtifactNode } from "./nodes/ArtifactNode";
 import { CommitNode } from "./nodes/CommitNode";
@@ -254,6 +257,9 @@ export type CanvasProps = {
    */
   onAttachPrincipleToVirtual?: (virtualNodeId: string, principleId: string) => void;
   onAttachSkillToVirtual?: (virtualNodeId: string, skillId: string) => void;
+  /** Whether principle/skill cards on the canvas offer the long-press bind
+   * wire. False for read-only viewers. */
+  canBindContext?: boolean;
   /** Whether this host/session may rewrite a node owned dependency list. */
   canMutateNode?: (nodeId: string) => boolean;
   canMutateGitLayout?: boolean;
@@ -322,6 +328,7 @@ function CanvasInner({
   onTemplateDrop,
   onAttachPrincipleToVirtual,
   onAttachSkillToVirtual,
+  canBindContext = false,
   canMutateNode = () => false,
   canMutateGitLayout = false,
   canMutateLaneLayout = false,
@@ -676,6 +683,50 @@ function CanvasInner({
     [resolveConnectableNodeId],
   );
 
+  /* Publish the bind affordance to the context tiles, and withdraw it when the
+   * canvas unmounts so a later read-only canvas never inherits it. */
+  useEffect(() => {
+    setContextBindingEnabled(canBindContext);
+  }, [canBindContext]);
+  useEffect(() => () => setContextBindingEnabled(false), []);
+
+  /* One entry point for both kinds, routed to the same attach handlers the
+   * library drop uses, so the write and its last-moment checks stay in App. */
+  const onBindContextToNode = useCallback(
+    (targetNodeId: string, entryKind: ContextEntryKind, entryId: string) => {
+      if (entryKind === "skill") onAttachSkillToVirtual?.(targetNodeId, entryId);
+      else onAttachPrincipleToVirtual?.(targetNodeId, entryId);
+    },
+    [onAttachPrincipleToVirtual, onAttachSkillToVirtual],
+  );
+
+  /* Where an attach wire (one pulled from a principle or skill card) would
+   * land. Only an agent tile can receive it; every other surface — the pane,
+   * a lane, another card, a collapsed instance box — cancels the gesture rather
+   * than doing something else, because there is no "create" meaning for an
+   * attach the way there is for a dependency. */
+  const resolveBindTarget = useCallback(
+    (
+      drag: WiringDrag,
+      clientX: number,
+      clientY: number,
+    ): string | null => {
+      if (drag.intent.kind !== "attach") return null;
+      const surface = resolveDropSurface(clientX, clientY);
+      if (surface.kind !== "target") return null;
+      const target = nodesByIdRef.current.get(surface.targetId);
+      return canBindContextToNode(
+        drag.intent.entryKind,
+        drag.intent.entryId,
+        target,
+        canMutateNode(surface.targetId),
+      )
+        ? surface.targetId
+        : null;
+    },
+    [canMutateNode, resolveDropSurface],
+  );
+
   /* The wire's lifecycle. Mounted only while one is in flight, so the canvas
    * carries no pointer listeners at rest.
    *
@@ -684,6 +735,40 @@ function CanvasInner({
    * coming back, and a release anywhere has to end it. */
   useEffect(() => {
     if (!wiringDrag) return;
+    const { intent } = wiringDrag;
+    if (intent.kind === "attach") {
+      const onAttachMove = (event: PointerEvent) => {
+        moveWiringPointer(
+          { x: event.clientX, y: event.clientY },
+          resolveBindTarget(wiringDrag, event.clientX, event.clientY),
+        );
+      };
+      const onAttachUp = (event: PointerEvent) => {
+        const targetId = resolveBindTarget(
+          wiringDrag,
+          event.clientX,
+          event.clientY,
+        );
+        endWiringDrag();
+        if (targetId) {
+          onBindContextToNode(targetId, intent.entryKind, intent.entryId);
+        }
+      };
+      const onAttachKeyDown = (event: KeyboardEvent) => {
+        if (event.key === "Escape") endWiringDrag();
+      };
+      const onAttachCancel = () => endWiringDrag();
+      window.addEventListener("pointermove", onAttachMove);
+      window.addEventListener("pointerup", onAttachUp);
+      window.addEventListener("pointercancel", onAttachCancel);
+      window.addEventListener("keydown", onAttachKeyDown, true);
+      return () => {
+        window.removeEventListener("pointermove", onAttachMove);
+        window.removeEventListener("pointerup", onAttachUp);
+        window.removeEventListener("pointercancel", onAttachCancel);
+        window.removeEventListener("keydown", onAttachKeyDown, true);
+      };
+    }
     const onPointerMove = (event: PointerEvent) => {
       const surface = resolveDropSurface(event.clientX, event.clientY);
       const action = resolveWiringDrop(
@@ -754,6 +839,8 @@ function CanvasInner({
   }, [
     wiringDrag,
     resolveDropSurface,
+    resolveBindTarget,
+    onBindContextToNode,
     canMutateNode,
     onConnectDependency,
     onCreateDependencyVirtualAt,

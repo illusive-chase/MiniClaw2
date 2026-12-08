@@ -17,11 +17,25 @@ import { useSyncExternalStore } from "react";
 /** Where the wire currently ends, in screen coordinates. */
 export type WiringPoint = { x: number; y: number };
 
+/* What releasing the wire means. A dependency wire leaves an agent tile and
+ * declares `scheduled_deps` on whatever it lands on; an attach wire leaves a
+ * context tile (a principle or a skill card) and appends that library entry to
+ * the target's pending selections. Same gesture, same overlay, different
+ * endpoints — so the meaning travels with the drag rather than with whoever
+ * reads it. */
+export type WiringIntent =
+  | { kind: "dependency" }
+  | { kind: "attach"; entryKind: "principle" | "skill"; entryId: string };
+
+export const DEPENDENCY_WIRING: WiringIntent = { kind: "dependency" };
+
 export type WiringDrag = {
   /** The node the wire leaves — always a durable id, never an instance box. */
   sourceId: string;
   /** Screen coordinates of the button the press started on. */
   origin: WiringPoint;
+  /** Read by the canvas on release and by tiles deciding whether to light up. */
+  intent: WiringIntent;
 };
 
 /* Two subscriber sets, because the two halves of this state change at very
@@ -68,8 +82,12 @@ export function getWiringHoverTargetId(): string | null {
 
 /** Begin a wire from `sourceId`. The origin doubles as the first pointer
  * position so the wire has a defined shape before the pointer moves. */
-export function startWiringDrag(sourceId: string, origin: WiringPoint): void {
-  drag = { sourceId, origin };
+export function startWiringDrag(
+  sourceId: string,
+  origin: WiringPoint,
+  intent: WiringIntent = DEPENDENCY_WIRING,
+): void {
+  drag = { sourceId, origin, intent };
   pointer = origin;
   hoverTargetId = null;
   for (const listener of dragListeners) listener();

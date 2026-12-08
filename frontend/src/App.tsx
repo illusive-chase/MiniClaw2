@@ -177,6 +177,7 @@ import {
   canConnectDependency,
   ScheduledDepsUpdateQueue,
 } from "./canvas/dependencyWiring";
+import { canBindContextToNode } from "./canvas/contextWiring";
 
 /** Top-level surfaces. `template` is the template editor, which used to be a
  * `fixed inset-0` overlay stacked on top of `project`.
@@ -1104,6 +1105,19 @@ export function App() {
     },
     [canMutateCanvasNode, canvasNodesById],
   );
+  /* A principle/skill wire pulled from a context card: the same rule the attach
+   * handlers below enforce, evaluated live so tiles light up only where the
+   * release would actually write. */
+  const canAcceptCanvasBinding = useCallback(
+    (entryKind: "principle" | "skill", entryId: string, targetNodeId: string) =>
+      canBindContextToNode(
+        entryKind,
+        entryId,
+        canvasNodesById.get(targetNodeId),
+        canMutateCanvasNode(targetNodeId),
+      ),
+    [canMutateCanvasNode, canvasNodesById],
+  );
   const activeCanvasNodeIds = useMemo(
     () => activeNodesFromList.map((node) => node.id),
     [activeNodesFromList],
@@ -1775,33 +1789,44 @@ export function App() {
     (virtualNodeId: string, principleId: string) => {
       const target = nodesRef.current.find((n) => n.id === virtualNodeId);
       if (
-        !target ||
-        target.state !== "virtual" ||
-        target.obsolete_reason ||
-        !extraPrinciplesAvailable(nodeClassification(target))
+        !canBindContextToNode(
+          "principle",
+          principleId,
+          target,
+          canMutateCanvasNode(virtualNodeId),
+        ) ||
+        !target
       ) {
         return;
       }
       const current = target.pending_extra_principles ?? [];
-      if (current.includes(principleId)) return;
       void updateVirtualNode(virtualNodeId, {
         pending_extra_principles: [...current, principleId],
       });
     },
-    [updateVirtualNode],
+    [canMutateCanvasNode, updateVirtualNode],
   );
 
   const handleAttachSkillToVirtual = useCallback(
     (virtualNodeId: string, skillId: string) => {
       const target = nodesRef.current.find((n) => n.id === virtualNodeId);
-      if (!target || target.state !== "virtual" || target.obsolete_reason) return;
+      if (
+        !canBindContextToNode(
+          "skill",
+          skillId,
+          target,
+          canMutateCanvasNode(virtualNodeId),
+        ) ||
+        !target
+      ) {
+        return;
+      }
       const current = target.pending_extra_skills ?? [];
-      if (current.some((selection) => selection.id === skillId)) return;
       void updateVirtualNode(virtualNodeId, {
         pending_extra_skills: [...current, { id: skillId, suggest: false }],
       });
     },
-    [updateVirtualNode],
+    [canMutateCanvasNode, updateVirtualNode],
   );
 
   /* The library preview modal's attach button targets whatever virtual node is
@@ -3012,6 +3037,7 @@ export function App() {
       canCreateVirtual: !virtualCreateDisabled,
       canMutateNode: canMutateCanvasNode,
       canAcceptDependency: canAcceptCanvasDependency,
+      canAcceptBinding: canAcceptCanvasBinding,
       canPromoteVirtual:
         executionAvailable && !projectMutationPending && !readOnly,
       canDequeue: !projectMutationPending && !readOnly,
@@ -3051,6 +3077,7 @@ export function App() {
     isNodeNative,
     canMutateCanvasNode,
     canAcceptCanvasDependency,
+    canAcceptCanvasBinding,
   ]);
 
   const canvasPositions = useMemo(() => ({
@@ -3805,6 +3832,7 @@ export function App() {
               onTemplateDrop={onTemplateDrop}
               onAttachPrincipleToVirtual={handleAttachPrincipleToVirtual}
               onAttachSkillToVirtual={handleAttachSkillToVirtual}
+              canBindContext={!readOnly}
               canMutateNode={canMutateCanvasNode}
               canMutateGitLayout={!readOnly && session?.capabilities?.git_review !== false}
               canMutateLaneLayout={!readOnly}
