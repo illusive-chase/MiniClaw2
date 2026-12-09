@@ -177,15 +177,17 @@ class AgentSkillLibraryTests(unittest.TestCase):
     def test_materializes_claude_plugin_and_codex_extra_roots(self) -> None:
         source = _write_skill(self.root / "source", "alpha", name="Alpha")
         import_agent_skill(str(source), store_root=self.store_root)
-        claude = materialize_agent_skills(
-            [{"id": "alpha", "suggest": True}],
-            provider="claude",
-            store_root=self.store_root,
-            workspace_root=self.root / "claude-run",
-        )
-        self.assertTrue((claude.plugin_dir / "skills" / "alpha" / "SKILL.md").is_file())
-        self.assertEqual(claude.audit[0]["mechanism"], "claude-plugin-dir")
-        self.assertEqual(len(claude.suggestions), 1)
+        for provider in ("claude", "tclaude"):
+            with self.subTest(provider=provider):
+                claude = materialize_agent_skills(
+                    [{"id": "alpha", "suggest": True}],
+                    provider=provider,
+                    store_root=self.store_root,
+                    workspace_root=self.root / f"{provider}-run",
+                )
+                self.assertTrue((claude.plugin_dir / "skills" / "alpha" / "SKILL.md").is_file())
+                self.assertEqual(claude.audit[0]["mechanism"], "claude-plugin-dir")
+                self.assertEqual(len(claude.suggestions), 1)
 
         codex = materialize_agent_skills(
             ["skills.alpha", "skills.missing"],

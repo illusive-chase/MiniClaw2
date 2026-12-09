@@ -23,7 +23,7 @@ class ModelPreset(BaseModel):
 
     id: str
     label: str
-    provider: Literal["claude", "codex"]
+    provider: Literal["claude", "tclaude", "codex"]
     model: str
     description: str = ""
     model_provider: str | None = None

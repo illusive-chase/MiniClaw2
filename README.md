@@ -1,8 +1,8 @@
 # MiniClaw2
 
 A minimal coding-agent wrapper with a graph-oriented web GUI. The Python
-backend wraps provider adapters for Claude Code (native `claude` CLI
-driven over a PTY) and Codex (`codex app-server`) over FastAPI +
+backend wraps provider adapters for Claude Code and TClaude (native `claude` /
+`tclaude` CLIs driven over a PTY) and Codex (`codex app-server`) over FastAPI +
 WebSocket, paired with a React + Vite + React Flow frontend.
 
 ## Architecture
@@ -246,6 +246,14 @@ Env:
   `<repo>/frontend/dist`; only export manually for non-editable
   installs.
 - Claude provider: whatever auth the `claude` CLI already uses on your machine.
+- TClaude provider：先安装 `tclaude` 并执行 `tclaude login`。内置的
+  `tclaude-opus` 预设使用 `opus` 别名、`high` effort；具体模型由 TClaude 路由。
+  普通执行、续接、Q/A、技能插件与代码审查复用 Claude 的原生流程。
+  TClaude 的用户配置、hooks、快捷键和会话日志位于 `~/.tclaude`；
+  Claude 使用 `CLAUDE_CONFIG_DIR`（若设置）或 `~/.claude`。
+  后端启动时分别合并两者的 hooks，并保留已有配置和其他 hooks。
+  `MINICLAW_TCLAUDE_BIN` 可指定可执行文件路径，默认从 `PATH` 查找 `tclaude`；
+  `MINICLAW_CLAUDE_BIN` 继续独立控制 Claude。
 - Codex provider: `codex` must be on `PATH` and `codex doctor` should
   show working auth/config. The adapter uses
   `codex app-server --listen stdio://`, launched from the project cwd.
@@ -276,7 +284,7 @@ is no separate hard-coded or protected preset catalog. The Projects page's
 **Global settings** panel can:
 
 - view the active configuration path and every configured preset;
-- add and edit Codex or Claude presets;
+- 添加或编辑 Codex、Claude、TClaude 预设；
 - delete any non-default preset that is not referenced by a project;
 - configure the default preset, language, concurrency, and auto-commit value
   used by new projects.

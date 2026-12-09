@@ -11,6 +11,7 @@ from .base import (
 )
 from .claude import ClaudeProvider
 from .codex import CodexProvider
+from .tclaude import TClaudeProvider
 
 __all__ = [
     "AgentProvider",
@@ -22,4 +23,5 @@ __all__ = [
     "ReviewSpec",
     "ClaudeProvider",
     "CodexProvider",
+    "TClaudeProvider",
 ]

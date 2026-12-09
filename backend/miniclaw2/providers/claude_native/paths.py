@@ -28,5 +28,12 @@ def pid_state_path(pid: int, data_dir: Path) -> Path:
     return data_dir / "sessions" / f"{pid}.json"
 
 
-def default_data_dir() -> Path:
-    return Path.home() / ".claude"
+def default_data_dir(provider: str = "claude") -> Path:
+    if provider == "tclaude":
+        # TClaude owns an isolated Claude Code profile, including settings,
+        # sessions, keybindings and projects/<cwd>/<session>.jsonl.
+        return Path.home() / ".tclaude"
+    if provider != "claude":
+        raise ValueError(f"unsupported native Claude provider: {provider}")
+    override = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(override).expanduser().resolve() if override else Path.home() / ".claude"

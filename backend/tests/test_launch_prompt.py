@@ -372,6 +372,16 @@ class QaModeBlockTests(unittest.TestCase):
         node.qa_mode = True
         self.assertEqual(build_qa_mode_block(node, provider="unknown"), "")
 
+    def test_tclaude_uses_the_native_ask_user_instructions(self) -> None:
+        node = _agent_node()
+        node.qa_mode = True
+        self.assertEqual(
+            build_qa_mode_block(node, provider="tclaude"),
+            build_qa_mode_block(node, provider="claude"),
+        )
+        node.qa_mode = False
+        self.assertEqual(build_qa_mode_block(node, provider="tclaude"), "")
+
     def test_composition_includes_and_omits_the_block(self) -> None:
         from miniclaw2.runner import _compose_launch_instructions
 

@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .paths import default_data_dir
+
 
 _HOOK_MARKER = "miniclaw2.claude_hook_bridge"
 _HOOK_SCRIPT_NAME = "claude_hook_bridge.py"
@@ -42,7 +44,7 @@ def install_hooks(settings_path: Path | None = None) -> Path:
     Returns the settings path we wrote to. Callers should invoke this
     once per daemon start (from FastAPI's startup event).
     """
-    target = settings_path or (Path.home() / ".claude" / "settings.json")
+    target = settings_path or (default_data_dir() / "settings.json")
     target.parent.mkdir(parents=True, exist_ok=True)
 
     settings = _read_json(target) or {}

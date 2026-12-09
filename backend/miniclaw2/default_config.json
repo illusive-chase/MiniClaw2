@@ -16,6 +16,17 @@
   },
   "model_presets": [
     {
+      "id": "tclaude-opus",
+      "label": "TClaude Opus",
+      "provider": "tclaude",
+      "model": "opus",
+      "description": "使用 TClaude 的 Opus 模型别名与独立配置目录。",
+      "model_provider": null,
+      "service_tier": null,
+      "reasoning_effort": "high",
+      "status": "active"
+    },
+    {
       "id": "opus-4-8",
       "label": "Claude Opus 4.8 (1M)",
       "provider": "claude",

@@ -122,6 +122,7 @@ from .providers import (
 )
 from .providers.claude import ClaudeProvider
 from .providers.codex import CodexProvider
+from .providers.tclaude import TClaudeProvider
 from .reap import reap_lane
 from .store import Store
 from .skills import (
@@ -2430,6 +2431,8 @@ def _make_provider(provider: str) -> AgentProvider:
         return CodexProvider()
     if normalized == "claude":
         return ClaudeProvider()
+    if normalized == "tclaude":
+        return TClaudeProvider()
     raise ValueError(f"unknown provider: {provider}")
 
 

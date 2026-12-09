@@ -110,6 +110,7 @@ from .model_catalog import list_model_presets
 from .path_resolve import LinkBase, resolve_markdown_href
 from .providers.claude_native import hook_runtime
 from .providers.claude_native.hook_installer import install_hooks
+from .providers.claude_native.paths import default_data_dir
 from .registry import (
     NonNativeNodeError,
     NonNativeProjectError,
@@ -877,15 +878,15 @@ def create_app(
         schedule_all = getattr(registry, "schedule_all", None)
         if schedule_all is not None:
             schedule_all()
-        # Generate the shared token before spawning any claude PTYs, and
-        # merge the AskUserQuestion / SessionStart / Stop hooks into the user's
-        # ~/.claude/settings.json. Both are idempotent.
+        # Both native CLIs need hooks in their own profile, matching the
+        # directory watched by ClaudeNativeSession. Installation is idempotent.
         hook_runtime.ensure_token()
         _set_hook_port_from_env()
-        try:
-            install_hooks()
-        except Exception:  # noqa: BLE001
-            logger.exception("failed to install claude hooks")
+        for provider in ("claude", "tclaude"):
+            try:
+                install_hooks(default_data_dir(provider) / "settings.json")
+            except Exception:  # noqa: BLE001
+                logger.exception("failed to install %s hooks", provider)
         try:
             yield
         finally:

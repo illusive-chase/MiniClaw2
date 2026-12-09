@@ -109,6 +109,32 @@ class GlobalStateApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertIn("default", response.json()["detail"])
 
+    def test_tclaude_preset_can_be_created_selected_and_persisted(self) -> None:
+        preset = {
+            "id": "custom-tclaude",
+            "label": "TClaude 自定义",
+            "provider": "tclaude",
+            "model": "opus",
+            "reasoning_effort": "high",
+        }
+        self.assertEqual(
+            self.client.post("/global-state/model-presets", json=preset).status_code,
+            201,
+        )
+        response = self.client.post("/sessions", json={
+            "cwd": self.workspace.name,
+            "name": "TClaude 测试",
+            "icon": {"glyph": "code", "hue": "coral"},
+            "model_preset_id": preset["id"],
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["provider"], "tclaude")
+        saved = load_global_config(self.root)
+        self.assertEqual(
+            next(item for item in saved.model_presets if item.id == preset["id"]).provider,
+            "tclaude",
+        )
+
     def test_legacy_user_template_matrix_does_not_block_preset_deletion(self) -> None:
         preset = {
             "id": "legacy-matrix-only",

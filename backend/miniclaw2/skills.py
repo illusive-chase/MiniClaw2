@@ -418,7 +418,7 @@ def materialize_agent_skills(
         return result
     root = contextspace_root(store_root)
     library = root / "skills"
-    if provider == "claude":
+    if provider in {"claude", "tclaude"}:
         mechanism = "claude-plugin-dir"
     elif provider == "codex":
         mechanism = "codex-extra-roots"
@@ -469,7 +469,7 @@ def materialize_agent_skills(
         return result
 
     try:
-        if provider != "claude":
+        if provider not in {"claude", "tclaude"}:
             raise SkillError(f"unsupported skill provider: {provider}")
         target_root = workspace_root / "skill-plugin"
         skills_target = target_root / "skills"

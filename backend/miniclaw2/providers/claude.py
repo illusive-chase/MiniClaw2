@@ -64,6 +64,7 @@ class ClaudeProvider:
     ) -> AsyncIterator[AgentProviderEvent]:
         try:
             self._session = ClaudeNativeSession(
+                provider=self.name,
                 cwd=context.project.root_path,
                 node_id=context.node.id,
                 project_id=context.project.id,
@@ -99,7 +100,7 @@ class ClaudeProvider:
                 yield AgentProviderEvent(
                     kind="error",
                     error=(
-                        "claude submit failed: "
+                        f"{self.name} submit failed: "
                         + (result.failure_reason or "unknown reason")
                     ),
                 )
@@ -114,15 +115,15 @@ class ClaudeProvider:
             if not terminal_seen:
                 yield AgentProviderEvent(
                     kind="error",
-                    error="claude provider stream ended without a terminal event",
+                    error=f"{self.name} provider stream ended without a terminal event",
                 )
         except ClaudeNativeError as exc:
             yield AgentProviderEvent(kind="error", error=str(exc))
         except Exception as exc:  # noqa: BLE001
-            logger.exception("claude native provider failed")
+            logger.exception("%s native provider failed", self.name)
             yield AgentProviderEvent(
                 kind="error",
-                error=f"unexpected claude provider error: {exc}",
+                error=f"unexpected {self.name} provider error: {exc}",
             )
         finally:
             session = self._session
@@ -143,11 +144,12 @@ class ClaudeProvider:
     ) -> AsyncIterator[AgentProviderEvent]:
         if spec.target.type != "uncommitted":
             yield AgentProviderEvent(
-                kind="error", error=f"unsupported Claude review target: {spec.target.type}"
+                kind="error", error=f"unsupported {self.name} review target: {spec.target.type}"
             )
             return
         try:
             self._session = ClaudeNativeSession(
+                provider=self.name,
                 cwd=context.project.root_path,
                 node_id=context.node.id,
                 project_id=context.project.id,
@@ -178,7 +180,7 @@ class ClaudeProvider:
             if not result.submitted:
                 yield AgentProviderEvent(
                     kind="error",
-                    error="claude code-review submit failed: "
+                    error=f"{self.name} code-review submit failed: "
                     + (result.failure_reason or "unknown reason"),
                 )
                 return
@@ -189,7 +191,7 @@ class ClaudeProvider:
                         yield AgentProviderEvent(
                             kind="error",
                             error=(
-                                "native code review requires a Claude Code version "
+                                f"native code review requires a {self.name} CLI version "
                                 "that provides /code-review"
                             ),
                         )
@@ -207,9 +209,9 @@ class ClaudeProvider:
         except ClaudeNativeError as exc:
             yield AgentProviderEvent(kind="error", error=str(exc))
         except Exception as exc:  # noqa: BLE001
-            logger.exception("claude native review failed")
+            logger.exception("%s native review failed", self.name)
             yield AgentProviderEvent(
-                kind="error", error=f"unexpected claude review error: {exc}"
+                kind="error", error=f"unexpected {self.name} review error: {exc}"
             )
         finally:
             session = self._session

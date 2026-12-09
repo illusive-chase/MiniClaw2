@@ -72,6 +72,7 @@ class ClaudeNativeSession:
         tool_allowlist: list[str] | None = None,
         plugin_dir: Path | None = None,
         data_dir: Path | None = None,
+        provider: str = "claude",
     ) -> None:
         self._cwd = cwd
         self._node_id = node_id
@@ -83,7 +84,8 @@ class ClaudeNativeSession:
         self._system_prompt_append = system_prompt_append
         self._tool_allowlist = tool_allowlist
         self._plugin_dir = plugin_dir
-        self._data_dir = data_dir or default_data_dir()
+        self._provider = provider
+        self._data_dir = data_dir or default_data_dir(provider)
 
         self._session_id: str = session_id or str(uuid4())
         self._pty: Any = None
@@ -118,7 +120,7 @@ class ClaudeNativeSession:
 
     async def start(self) -> None:
         """Spawn ``claude`` and wait for its SessionStart hook (or 45s timeout)."""
-        binary = resolve_claude_binary()
+        binary = resolve_claude_binary(self._provider)
         argv = build_argv(
             binary=binary,
             session_id=self._session_id,
@@ -135,6 +137,10 @@ class ClaudeNativeSession:
             node_id=self._node_id,
             project_id=self._project_id,
             session_id=self._session_id,
+            # Setting CLAUDE_CONFIG_DIR also relocates Claude's .claude.json
+            # credentials. Preserve the regular CLI's inherited environment;
+            # only TClaude must be pinned to its isolated profile.
+            data_dir=self._data_dir if self._provider == "tclaude" else None,
         )
 
         # Register the session-ready waiter before spawning: the child can
@@ -162,7 +168,7 @@ class ClaudeNativeSession:
             raise
         except Exception as exc:  # noqa: BLE001
             self._release_hook_registrations()
-            raise ClaudeNativeError(f"failed to spawn claude PTY: {exc}") from exc
+            raise ClaudeNativeError(f"failed to spawn {self._provider} PTY: {exc}") from exc
 
         submit_result = resolve_submit_key(self._data_dir)
         if submit_result.submit is None:
@@ -338,7 +344,7 @@ class ClaudeNativeSession:
                     yield AgentProviderEvent(
                         kind="error",
                         error=(
-                            "claude PTY exited before a turn-complete signal"
+                            f"{self._provider} PTY exited before a turn-complete signal"
                             + _pty_exit_detail(self._pty)
                         ),
                     )
@@ -360,7 +366,7 @@ class ClaudeNativeSession:
                         yield AgentProviderEvent(
                             kind="error",
                             error=(
-                                "claude stream stalled for "
+                                f"{self._provider} stream stalled for "
                                 f"{stall_timeout:g}s before a turn-complete signal"
                             ),
                         )
@@ -384,7 +390,7 @@ class ClaudeNativeSession:
         try:
             self._pty_write(b"\x03")
         except Exception:  # noqa: BLE001
-            logger.debug("Ctrl-C write to claude PTY failed", exc_info=True)
+            logger.debug("Ctrl-C write to %s PTY failed", self._provider, exc_info=True)
 
     async def close(self) -> None:
         if self._closed:
@@ -492,7 +498,7 @@ class ClaudeNativeSession:
         ready = self._session_ready_event
         output_event = self._pty_output_event
         if ready is None or output_event is None:
-            raise ClaudeNativeError("claude startup waiters were not initialized")
+            raise ClaudeNativeError(f"{self._provider} startup waiters were not initialized")
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _SESSION_READY_TIMEOUT
@@ -507,8 +513,9 @@ class ClaudeNativeSession:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 logger.warning(
-                    "claude SessionStart hook did not fire within %.0fs; "
+                    "%s SessionStart hook did not fire within %.0fs; "
                     "proceeding with a best-effort submit",
+                    self._provider,
                     _SESSION_READY_TIMEOUT,
                 )
                 return
@@ -541,7 +548,7 @@ class ClaudeNativeSession:
         # one write moves the selection but can leave the dialog unconfirmed.
         await asyncio.sleep(_WORKSPACE_TRUST_KEY_INTERVAL_SECONDS)
         self._pty_write(b"\r")
-        logger.info("accepted Claude workspace trust prompt for %s", self._cwd)
+        logger.info("accepted %s workspace trust prompt for %s", self._provider, self._cwd)
         return True
 
     def _startup_error(self) -> str | None:
@@ -554,7 +561,7 @@ class ClaudeNativeSession:
         detail = _pty_exit_detail(self._pty)
         terminal_output = output or _clean_terminal_output(self._pty_output_tail)
         suffix = f"; terminal output: {terminal_output}" if terminal_output else ""
-        return f"claude PTY exited before SessionStart hook{detail}{suffix}"
+        return f"{self._provider} PTY exited before SessionStart hook{detail}{suffix}"
 
     def _resolve_from_pid_state(self):
         if self._pty is None:

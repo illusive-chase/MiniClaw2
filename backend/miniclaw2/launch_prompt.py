@@ -52,6 +52,7 @@ _LIBRARY_INIT = "library_init.md"
 # tool that hallucinates on the other provider.
 _QA_MODE_BY_PROVIDER = {
     "claude": "qa_mode_claude.md",
+    "tclaude": "qa_mode_claude.md",
     "codex": "qa_mode_codex.md",
 }
 

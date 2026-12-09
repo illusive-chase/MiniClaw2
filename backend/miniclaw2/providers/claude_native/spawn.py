@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from pathlib import Path
 
 
 DISALLOWED_TOOLS = ("EnterPlanMode", "ExitPlanMode")
@@ -18,32 +19,23 @@ class ClaudeBinaryNotFoundError(RuntimeError):
     """Raised when we can't locate the ``claude`` binary on PATH."""
 
 
-def resolve_claude_binary() -> str:
-    """Resolve the ``claude`` binary once per process, cached via ``lru_cache``."""
-    resolved = _cached_resolve()
+def resolve_claude_binary(provider: str = "claude") -> str:
+    """Resolve each native CLI independently, caching successful lookups."""
+    if provider not in {"claude", "tclaude"}:
+        raise ValueError(f"unsupported native Claude provider: {provider}")
+    override = os.environ.get(f"MINICLAW_{provider.upper()}_BIN")
+    if override:
+        return override
+    resolved = _CACHED_BINS.get(provider) or shutil.which(provider)
     if resolved is None:
         raise ClaudeBinaryNotFoundError(
-            "'claude' binary not found on PATH; install Claude Code first"
+            f"'{provider}' binary not found on PATH; install {provider} first"
         )
+    _CACHED_BINS[provider] = resolved
     return resolved
 
 
-def _cached_resolve() -> str | None:
-    # Cached on first successful lookup so repeated spawns don't re-scan
-    # PATH. We can't decorate a nested function with lru_cache and re-raise
-    # cleanly, so use a module-level cache.
-    global _CACHED_BIN
-    if _CACHED_BIN is not None:
-        return _CACHED_BIN
-    override = os.environ.get("MINICLAW_CLAUDE_BIN")
-    if override:
-        _CACHED_BIN = override
-        return _CACHED_BIN
-    _CACHED_BIN = shutil.which("claude")
-    return _CACHED_BIN
-
-
-_CACHED_BIN: str | None = None
+_CACHED_BINS: dict[str, str] = {}
 
 
 def build_argv(
@@ -94,8 +86,11 @@ def build_env(
     node_id: str,
     project_id: str,
     session_id: str,
+    data_dir: Path | None = None,
 ) -> dict[str, str]:
     env = os.environ.copy()
+    if data_dir is not None:
+        env["CLAUDE_CONFIG_DIR"] = str(data_dir)
     env["MINICLAW_HOOK_URL"] = hook_url
     env["MINICLAW_HOOK_TOKEN"] = hook_token
     env["MINICLAW_NODE_ID"] = node_id

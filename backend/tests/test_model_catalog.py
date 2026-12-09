@@ -23,6 +23,7 @@ class ModelCatalogTest(unittest.TestCase):
             },
             {
                 "opus-4-8",
+                "tclaude-opus",
                 "opus-4-7",
                 "gpt-5.6",
                 "gpt-5.6-x",
@@ -41,6 +42,11 @@ class ModelCatalogTest(unittest.TestCase):
         self.assertEqual(default_code_review_model_preset_id(), "gpt-5.6")
 
     def test_active_preset_settings(self) -> None:
+        tclaude = get_model_preset("tclaude-opus")
+        self.assertEqual(tclaude.provider, "tclaude")
+        self.assertEqual(tclaude.model, "opus")
+        self.assertEqual(tclaude.reasoning_effort, "high")
+
         opus = get_model_preset("opus-4-8")
         self.assertEqual(opus.model, "claude-opus-4-8[1m]")
         self.assertEqual(opus.reasoning_effort, "xhigh")
