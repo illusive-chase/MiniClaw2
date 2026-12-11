@@ -460,13 +460,18 @@ export type ProbeStatus = {
   failures: number;
 };
 
-/** Host-local Codex launch wrapper; never syncs across devices. */
-export type CodexEnvSettings = {
+/** Host-local CLI launch wrapper (Codex, agy); never syncs across devices. */
+export type EnvWrapperSettings = {
   enabled: boolean;
   script_path: string;
   script_exists: boolean;
   shell: string;
 };
+
+export type CodexEnvSettings = EnvWrapperSettings;
+
+/** Providers whose CLI launch can be wrapped by a host-local env script. */
+export type EnvWrapperProvider = "codex" | "agy";
 
 export type SyncLocalSettings = {
   metadata_overdue_hours: number;

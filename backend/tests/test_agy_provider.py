@@ -39,7 +39,7 @@ def update(sid, u):
 sid = None
 for line in sys.stdin:
     msg = json.loads(line)
-    log.write(json.dumps({"argv": sys.argv[1:], "msg": msg, "node": os.environ.get("MINICLAW_NODE_ID")}) + "\n"); log.flush()
+    log.write(json.dumps({"argv": sys.argv[1:], "msg": msg, "node": os.environ.get("MINICLAW_NODE_ID"), "wrapped": os.environ.get("MC_AGY_WRAPPED")}) + "\n"); log.flush()
     method, rid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "fake", "version": "9.9.9"}}})
@@ -218,6 +218,35 @@ def test_interrupt_cancels_the_turn(tmp_path, fake_agy, monkeypatch) -> None:
     assert events[-1].kind == "done" and events[-1].final_state == "cancelled"
     cancel = [entry["msg"] for entry in fake_agy() if entry["msg"].get("method") == "session/cancel"]
     assert cancel == [{"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "sess-new"}}]
+
+
+def test_env_wrapper_script_is_sourced_before_agy(tmp_path, fake_agy) -> None:
+    from miniclaw2.agy_env import AgyEnvConfig, save_agy_env
+
+    script = tmp_path / "agy-env.sh"
+    script.write_text("export MC_AGY_WRAPPED=yes\n", encoding="utf-8")
+    store = tmp_path / "store"
+    store.mkdir()
+    save_agy_env(store, AgyEnvConfig(enabled=True, script_path=str(script)))
+    context = _context(tmp_path)
+    context.store_root = store
+    events = asyncio.run(_collect(AgyProvider().run(context)))
+    assert events[-1].kind == "done"
+    assert {entry["wrapped"] for entry in fake_agy()} == {"yes"}
+
+
+def test_missing_env_wrapper_script_fails_the_node(tmp_path, fake_agy) -> None:
+    from miniclaw2.agy_env import AgyEnvConfig, save_agy_env
+
+    store = tmp_path / "store"
+    store.mkdir()
+    save_agy_env(store, AgyEnvConfig(enabled=True, script_path=str(tmp_path / "gone.sh")))
+    context = _context(tmp_path)
+    context.store_root = store
+    events = asyncio.run(_collect(AgyProvider().run(context)))
+    assert [e.kind for e in events] == ["error"]
+    assert "不存在" in events[0].error
+    assert fake_agy() == []
 
 
 def test_review_is_unsupported(tmp_path) -> None:

@@ -19,7 +19,8 @@ import type {
   HostProfile,
   HostsResponse,
   SyncLocalSettings,
-  CodexEnvSettings,
+  EnvWrapperProvider,
+  EnvWrapperSettings,
   SyncOverview,
   ReviewBrief,
   NodeCategory,
@@ -554,21 +555,22 @@ export async function updateSyncLocalSettings(
   return res.json();
 }
 
-export async function getCodexEnv(): Promise<CodexEnvSettings> {
-  const res = await fetch("/global-state/codex-env");
-  if (!res.ok) throw new ApiError("getCodexEnv", res.status, await readErrorDetail(res));
+export async function getEnvWrapper(provider: EnvWrapperProvider): Promise<EnvWrapperSettings> {
+  const res = await fetch(`/global-state/${provider}-env`);
+  if (!res.ok) throw new ApiError("getEnvWrapper", res.status, await readErrorDetail(res));
   return res.json();
 }
 
-export async function updateCodexEnv(
-  body: Partial<Pick<CodexEnvSettings, "enabled" | "script_path">>,
-): Promise<CodexEnvSettings> {
-  const res = await fetch("/global-state/codex-env", {
+export async function updateEnvWrapper(
+  provider: EnvWrapperProvider,
+  body: Partial<Pick<EnvWrapperSettings, "enabled" | "script_path">>,
+): Promise<EnvWrapperSettings> {
+  const res = await fetch(`/global-state/${provider}-env`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw new ApiError("updateCodexEnv", res.status, await readErrorDetail(res));
+  if (!res.ok) throw new ApiError("updateEnvWrapper", res.status, await readErrorDetail(res));
   return res.json();
 }
 

@@ -266,7 +266,14 @@ Env:
   result. Skills are materialized under the run directory and passed as
   an ACP `additionalDirectories` entry. Code review is not supported, so
   an agy preset cannot be the code-review model. `MINICLAW_AGY_BIN`
-  overrides the executable.
+  overrides the executable. Like Codex, agy has an optional host-local
+  environment wrapper (Global settings → Antigravity 环境 wrapper, or
+  `GET/PATCH /global-state/agy-env`): when enabled, MiniClaw2 sources the
+  given script in `bash` (or `sh`) and then execs `agy acp`, so agy can
+  run in an environment the backend was not started with. The setting is
+  stored in `$MINICLAW_HOME/agy_env.local.json`, separate from Codex's
+  `codex_env.local.json`, and never syncs; a missing script fails the
+  node instead of falling back to the plain environment.
 - Codex provider: `codex` must be on `PATH` and `codex doctor` should
   show working auth/config. The adapter uses
   `codex app-server --listen stdio://`, launched from the project cwd.

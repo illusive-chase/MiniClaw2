@@ -20,7 +20,7 @@ import { storageGuidance, type StorageFailure } from "../storageMaintenance";
 import { StorageGuidanceBody } from "./StorageGuidanceBody";
 import { ModalShell } from "./ModalShell";
 import { RemoteAnswersSection } from "./RemoteAnswersSection";
-import { CodexEnvSection } from "./CodexEnvSection";
+import { EnvWrapperSection } from "./EnvWrapperSection";
 import { HostProfileSection, SyncLocalSettingsFields } from "./HostProfileSection";
 import { ageSince } from "../syncStatus";
 import { useSyncProgress } from "../useSyncProgress";
@@ -498,7 +498,8 @@ export function GlobalSettingsModal({
             </section>
           )}
 
-          <CodexEnvSection open={open} inputClass={inputClass} labelClass={labelClass} primaryButton={primaryButton} />
+          <EnvWrapperSection provider="codex" open={open} inputClass={inputClass} labelClass={labelClass} primaryButton={primaryButton} />
+          <EnvWrapperSection provider="agy" open={open} inputClass={inputClass} labelClass={labelClass} primaryButton={primaryButton} />
 
           {toolRequests && (
             <section className="rounded-lg border border-line bg-surface-raised p-4 shadow-card">

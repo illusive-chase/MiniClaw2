@@ -30,8 +30,11 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+from ..agy_env import load_agy_env
 from ..domain import GateSubtype
+from ..env_wrapper import wrap_command
 from ..events import Activity, TextDelta, Thinking, Usage
+from ..global_config import miniclaw_home
 from ..model_catalog import get_model_preset
 from .base import AgentProviderContext, AgentProviderEvent, GateRequest, ReviewSpec
 from .claude_native import hook_runtime
@@ -90,6 +93,7 @@ class AgyProvider:
                 binary=resolve_agy_binary(),
                 cwd=context.project.root_path,
                 env=_hook_env(node_id, context.project.id),
+                env_script=_agy_env_script(context),
             ) as client:
                 self._client = client
                 async for event in self._run_turn(client, context):
@@ -421,6 +425,12 @@ def _additional_directories(context: AgentProviderContext) -> list[str]:
     return [str(root)] if root is not None else []
 
 
+def _agy_env_script(context: AgentProviderContext) -> Path | None:
+    """The host-local env script to source before launch, when enabled."""
+    root = miniclaw_home(getattr(context, "store_root", None))
+    return load_agy_env(root).resolved_script()
+
+
 def _hook_env(node_id: str, project_id: str) -> dict[str, str]:
     env = os.environ.copy()
     env["MINICLAW_HOOK_URL"] = hook_runtime.ask_url()
@@ -439,10 +449,18 @@ class _AcpClient:
     bypassed, so this is only a fallback) and anything else is refused.
     """
 
-    def __init__(self, *, binary: str, cwd: str | None, env: dict[str, str]) -> None:
-        self._argv = [binary, "acp", "--dangerously-skip-permissions"]
+    def __init__(
+        self,
+        *,
+        binary: str,
+        cwd: str | None,
+        env: dict[str, str],
+        env_script: Path | None = None,
+    ) -> None:
+        self._binary = binary
         self._cwd = str(Path(cwd).resolve(strict=False)) if cwd else None
         self._env = env
+        self._env_script = env_script
         self._proc: asyncio.subprocess.Process | None = None
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -454,8 +472,13 @@ class _AcpClient:
         self._closing = False
 
     async def __aenter__(self) -> "_AcpClient":
+        argv = [self._binary, "acp", "--dangerously-skip-permissions"]
+        if self._env_script is not None:
+            if not self._env_script.is_file():
+                raise RuntimeError(f"agy 环境 wrapper 脚本不存在：{self._env_script}")
+            argv = wrap_command(self._env_script, argv, program="miniclaw2-agy-env")
         self._proc = await asyncio.create_subprocess_exec(
-            *self._argv,
+            *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
