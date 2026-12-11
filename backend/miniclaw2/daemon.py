@@ -233,6 +233,41 @@ def last_update_run(home: Path) -> dict[str, Any] | None:
     return None
 
 
+# ---------------------------------------------------------------- build stamp
+
+FRONTEND_DIR = "frontend"
+DIST_DIR = "dist"
+BUILD_STAMP = ".build-stamp"
+
+
+def frontend_tree(repo: Path, commit: str | None = None) -> str | None:
+    """The content hash of ``frontend/`` at ``commit`` (HEAD when omitted).
+
+    Deliberately the tree object, not the commit: two commits that leave the
+    frontend untouched hash the same, so an unchanged frontend is provably a
+    build that does not need repeating.
+    """
+    spec = f"{commit}:{FRONTEND_DIR}" if commit else f"HEAD:{FRONTEND_DIR}"
+    return _git_output(repo, "rev-parse", "--verify", "--quiet", spec)
+
+
+def read_build_stamp(dist: Path) -> str | None:
+    try:
+        value = (dist / BUILD_STAMP).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def write_build_stamp(dist: Path, tree: str) -> None:
+    # Written after the build, never before: vite empties outDir, so a stamp
+    # that survived a failed build would claim a dist that does not exist.
+    try:
+        (dist / BUILD_STAMP).write_text(tree + "\n", encoding="utf-8")
+    except OSError as exc:
+        logger.warning("无法写入构建戳：%s", exc)
+
+
 # ---------------------------------------------------------------- update plan
 
 
@@ -324,6 +359,14 @@ class Supervisor:
         self._server: socket.socket | None = None
         self._lock_file: Any = None
         self._passcode = os.environ.get(PASSCODE_ENV)
+        #: Serializes ``npm run build``: the self-heal on start and the update
+        #: pipeline both write ``frontend/dist``.
+        self._build_lock = threading.Lock()
+        self.frontend_error: str | None = None
+        self.frontend_built_at: float | None = None
+        #: The frontend tree whose build last failed; crash restarts do not
+        #: retry it, an explicit start or ``daemon restart`` does.
+        self._failed_tree: str | None = None
 
     # ---- lifecycle ----
 
@@ -353,6 +396,7 @@ class Supervisor:
                 self.phase = "updating"
                 threading.Thread(target=self._resume_update, daemon=True).start()
             else:
+                self._ensure_frontend_build()
                 self._start_children()
                 self.phase = "running"
             self._write_state()
@@ -449,6 +493,54 @@ class Supervisor:
         self._start_backend()
         self._start_vite()
 
+    def _ensure_frontend_build(self, *, retry_failed: bool = True) -> None:
+        """Rebuild the production bundle when ``dist`` no longer matches HEAD.
+
+        The checkout moves outside the update pipeline too — a manual
+        ``git pull``, the update leaving the checkout at the new head, or a
+        plain restart — and the backend serves whatever ``dist`` holds. The
+        build stamp is the only durable record of what that bundle was built
+        from, so every backend start checks it rather than trusting the
+        revision this process happened to load.
+        """
+        if self.config.dev:
+            return
+        with self.lock:
+            if self.phase == "updating":
+                # ``_apply_rebuild`` owns the build for this run.
+                return
+        # Never call this while holding ``self.lock``: a build takes minutes
+        # and the control socket answers ``status`` under that lock.
+        if not self._dist_stale():
+            return
+        tree = frontend_tree(self.config.repo)
+        if not retry_failed and tree is not None and tree == self._failed_tree:
+            return
+        try:
+            detail = self._build()
+        except UpdateFailed as exc:
+            self._failed_tree = tree
+            self.frontend_error = exc.detail
+            logger.error("前端重建失败，继续使用现有 dist：%s", exc.detail)
+            return
+        self._failed_tree = None
+        self.frontend_error = None
+        self.frontend_built_at = time.time()
+        self._cleanup_dist_backup()
+        logger.info("前端已重建：%s", detail)
+
+    def _dist_stale(self, commit: str | None = None) -> bool:
+        """Whether ``frontend/dist`` was built from something other than ``commit``."""
+        expected = frontend_tree(self.config.repo, commit)
+        if expected is None:
+            # Not a Git checkout, or no frontend at that revision: nothing to
+            # compare against, so do not rebuild on a guess.
+            return False
+        dist = self.config.repo / FRONTEND_DIR / DIST_DIR
+        if not (dist / "index.html").is_file():
+            return True
+        return read_build_stamp(dist) != expected
+
     def _stop_child(self, child: Child) -> None:
         process = child.process
         if process is None:
@@ -476,6 +568,16 @@ class Supervisor:
         self._stop_child(self.backend)
 
     def _watch(self) -> None:
+        with self.lock:
+            due = (
+                self.phase == "running"
+                and self.backend.restart_at is not None
+                and time.time() >= self.backend.restart_at
+            )
+        if due:
+            # A crash restart is also a backend start: refresh a stale bundle
+            # first, outside the lock, then let the loop below start it.
+            self._ensure_frontend_build(retry_failed=False)
         with self.lock:
             if self.phase != "running":
                 return
@@ -516,6 +618,7 @@ class Supervisor:
                 raise DaemonError("正在更新，稍后再重启")
             self.phase = "restarting"
         self._stop_children()
+        self._ensure_frontend_build()
         with self.lock:
             self.crashloop = None
             self.backend.crashes.clear()
@@ -619,6 +722,11 @@ class Supervisor:
                 "repo": str(self.config.repo),
                 "head": _git_output(self.config.repo, "rev-parse", "HEAD"),
                 "children": {"backend": self.backend.payload(), "vite": self.vite.payload()},
+                "frontend": {
+                    "dev": self.config.dev,
+                    "built_at": self.frontend_built_at,
+                    "error": self.frontend_error,
+                },
                 "update": self.run,
             }
 
@@ -692,6 +800,12 @@ class Supervisor:
             if changed is None:
                 raise UpdateFailed("plan", "无法比较运行版本与目标版本")
             run["plan"] = update_plan([line for line in changed.splitlines() if line.strip()])
+            # The diff only says what changed since the running revision. The
+            # bundle can be older than that (a restart after a manual pull
+            # moves the running revision without building), so the stamp has
+            # the final word on whether the target needs a build.
+            if not self.config.dev and self._dist_stale(run["target"]):
+                run["plan"]["frontend"] = True
             return ", ".join(key for key, needed in run["plan"].items() if needed) or "无需安装或构建"
 
         try:
@@ -748,17 +862,22 @@ class Supervisor:
             self._step("build", self._build)
 
     def _build(self) -> str:
-        frontend = self.config.repo / "frontend"
-        dist, previous = frontend / "dist", frontend / "dist.prev"
-        if previous.exists():
-            shutil.rmtree(previous)
-        if dist.exists():
-            dist.replace(previous)
-        try:
-            return self._command("build", ["npm", "run", "build"], frontend)
-        except UpdateFailed:
-            self._restore_dist()
-            raise
+        with self._build_lock:
+            frontend = self.config.repo / FRONTEND_DIR
+            dist, previous = frontend / DIST_DIR, frontend / "dist.prev"
+            tree = frontend_tree(self.config.repo)
+            if previous.exists():
+                shutil.rmtree(previous)
+            if dist.exists():
+                dist.replace(previous)
+            try:
+                detail = self._command("build", ["npm", "run", "build"], frontend)
+            except UpdateFailed:
+                self._restore_dist()
+                raise
+            if tree is not None:
+                write_build_stamp(dist, tree)
+            return detail
 
     def _restore_dist(self) -> None:
         frontend = self.config.repo / "frontend"
@@ -1002,18 +1121,30 @@ def _preflight(config: DaemonConfig) -> None:
             raise DaemonError("frontend/node_modules 不存在，请先在 frontend/ 运行 npm install")
         if config.port == config.vite_port:
             raise DaemonError("后端端口不能与 Vite 端口相同")
-    elif not (config.repo / "frontend" / "dist" / "index.html").is_file():
-        raise DaemonError("frontend/dist 尚未构建，请先在 frontend/ 运行 npm run build")
+    elif not (config.repo / FRONTEND_DIR / DIST_DIR / "index.html").is_file():
+        if shutil.which("npm") is None:
+            raise DaemonError(
+                "frontend/dist 尚未构建，且 PATH 上没有 npm：请先安装 Node.js 后由 daemon 自动构建，"
+                "或在 frontend/ 运行 npm run build"
+            )
+        logger.info("frontend/dist 尚未构建，启动前自动构建")
 
 
 def _wait_until_serving(home: Path, process: subprocess.Popen[bytes], timeout: float = 90.0) -> dict[str, Any] | None:
     deadline = time.monotonic() + timeout
+    # A first start may build the frontend before the backend exists; that
+    # time is bounded by the build step's own timeout, not the serving one.
+    hard_deadline = time.monotonic() + STEP_TIMEOUT_SECONDS + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
             return None
         try:
             status = request("status", home=home, timeout=2)
         except DaemonError:
+            time.sleep(0.5)
+            continue
+        if status.get("phase") == "starting":
+            deadline = min(hard_deadline, time.monotonic() + timeout)
             time.sleep(0.5)
             continue
         backend = status.get("children", {}).get("backend", {})
@@ -1046,6 +1177,9 @@ def _print_status(status: dict[str, Any]) -> None:
     print(f"地址:     http://{'127.0.0.1' if host in {'0.0.0.0', '::'} else host}:{config.get('dev') and config.get('vite_port') or config.get('port')}")
     if status.get("crashloop"):
         print(f"注意:     {status['crashloop']}")
+    frontend_error = (status.get("frontend") or {}).get("error")
+    if frontend_error:
+        print(f"前端:     重建失败，仍在使用旧的 dist · {frontend_error}")
     run = status.get("update")
     if run:
         print(f"最近更新: {run.get('status')} · {str(run.get('old_head') or '')[:8]} → {str(run.get('target') or '')[:8]}"

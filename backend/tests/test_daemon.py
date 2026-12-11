@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from miniclaw2 import daemon
 
@@ -155,6 +156,54 @@ class DaemonUpdateTests(unittest.TestCase):
         self.assertEqual(self.supervisor.run["status"], "succeeded")
         self.assertTrue(self.supervisor.run["plan"]["frontend"])
         build.assert_called_once()
+
+    def test_restart_after_local_pull_rebuilds_a_stale_dist(self) -> None:
+        """The regression: a pull plus a restart used to leave dist old forever.
+
+        The checkout moved with the pull, so the running revision equalled the
+        target and a diff against it was empty — no build was ever planned.
+        """
+        (self.upstream / "frontend").mkdir()
+        self.publish("frontend/example.txt")
+        subprocess.run(
+            ["git", "pull", "--ff-only", "--quiet", str(self.remote), "main"],
+            cwd=self.repo, check=True, capture_output=True, text=True,
+        )
+        dist = self.repo / "frontend" / "dist"
+        dist.mkdir(parents=True, exist_ok=True)
+        (dist / "index.html").write_text("old\n")
+        with patch.object(self.supervisor, "_build", side_effect=self.build_stub(dist)) as build:
+            daemon.request("restart", home=self.home)
+            self.wait(lambda: build.call_count == 1 and self.healthy())
+            daemon.request("restart", home=self.home)
+            self.wait(lambda: self.supervisor.phase == "running" and self.healthy())
+        self.assertEqual(build.call_count, 1, "an unchanged frontend must not rebuild")
+        self.assertEqual(daemon.read_build_stamp(dist), daemon.frontend_tree(self.repo))
+
+    def test_crash_restart_builds_a_stale_dist_first(self) -> None:
+        """The watchdog restart is a backend start too, and heals dist the same way."""
+        (self.upstream / "frontend").mkdir()
+        self.publish("frontend/example.txt")
+        subprocess.run(
+            ["git", "pull", "--ff-only", "--quiet", str(self.remote), "main"],
+            cwd=self.repo, check=True, capture_output=True, text=True,
+        )
+        dist = self.repo / "frontend" / "dist"
+        dist.mkdir(parents=True, exist_ok=True)
+        (dist / "index.html").write_text("old\n")
+        (dist / daemon.BUILD_STAMP).write_text("0" * 40 + "\n")
+        with patch.object(self.supervisor, "_build", side_effect=self.build_stub(dist)) as build:
+            process = self.supervisor.backend.process
+            assert process is not None
+            os.killpg(process.pid, 9)
+            self.wait(lambda: build.call_count == 1 and self.healthy())
+        self.assertEqual(daemon.read_build_stamp(dist), daemon.frontend_tree(self.repo))
+
+    def build_stub(self, dist: Path):
+        def build() -> str:
+            (dist / daemon.BUILD_STAMP).write_text(daemon.frontend_tree(self.repo) or "")
+            return "built"
+        return build
 
     def test_failed_start_rolls_back_to_the_old_head(self) -> None:
         old = _git("rev-parse", "HEAD", cwd=self.repo)
