@@ -16,6 +16,7 @@ _CONFIG_FILENAME = "config.json"
 _DEFAULT_CONFIG_PATH = Path(__file__).with_name("default_config.json")
 _PRESET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _LOCK = RLock()
+CODE_REVIEW_PROVIDERS = frozenset({"claude", "tclaude", "codex"})
 
 
 class ModelPreset(BaseModel):
@@ -23,7 +24,7 @@ class ModelPreset(BaseModel):
 
     id: str
     label: str
-    provider: Literal["claude", "tclaude", "codex"]
+    provider: Literal["claude", "tclaude", "codex", "agy"]
     model: str
     description: str = ""
     model_provider: str | None = None
@@ -128,6 +129,10 @@ class GlobalConfig(BaseModel):
         )
         if code_review_preset.status != "active":
             raise ValueError("code review model_preset_id must reference an active preset")
+        if code_review_preset.provider not in CODE_REVIEW_PROVIDERS:
+            raise ValueError(
+                f"code review does not support the {code_review_preset.provider} provider"
+            )
         return self
 
 

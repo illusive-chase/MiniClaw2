@@ -254,6 +254,19 @@ Env:
   后端启动时分别合并两者的 hooks，并保留已有配置和其他 hooks。
   `MINICLAW_TCLAUDE_BIN` 可指定可执行文件路径，默认从 `PATH` 查找 `tclaude`；
   `MINICLAW_CLAUDE_BIN` 继续独立控制 Claude。
+- Antigravity provider: `agy` must be on `PATH` and logged in (`agy login`).
+  The adapter speaks `agy acp` (stdio JSON-RPC): `session/new` /
+  `session/resume`, `session/set_model`, one `session/prompt` per turn,
+  `session/cancel` for interrupt. The selected preset's `model` is the
+  full agy model id (agy encodes effort in it, e.g.
+  `gemini-4-neon-high`). Ask-user runs through agy's own `ask_question`
+  tool: MiniClaw2 installs a global `PreToolUse` hook in
+  `~/.gemini/config/hooks.json` (only the `miniclaw2` key is rewritten)
+  that asks the backend, and the user's answer is returned as the tool
+  result. Skills are materialized under the run directory and passed as
+  an ACP `additionalDirectories` entry. Code review is not supported, so
+  an agy preset cannot be the code-review model. `MINICLAW_AGY_BIN`
+  overrides the executable.
 - Codex provider: `codex` must be on `PATH` and `codex doctor` should
   show working auth/config. The adapter uses
   `codex app-server --listen stdio://`, launched from the project cwd.
@@ -284,7 +297,7 @@ is no separate hard-coded or protected preset catalog. The Projects page's
 **Global settings** panel can:
 
 - view the active configuration path and every configured preset;
-- 添加或编辑 Codex、Claude、TClaude 预设；
+- 添加或编辑 Codex、Claude、TClaude、Antigravity 预设；
 - delete any non-default preset that is not referenced by a project;
 - configure the default preset, language, concurrency, and auto-commit value
   used by new projects.

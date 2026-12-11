@@ -201,6 +201,17 @@ class AgentSkillLibraryTests(unittest.TestCase):
         self.assertEqual(codex.env_overrides, {})
         self.assertTrue(codex.audit[1]["missing"])
 
+        agy = materialize_agent_skills(
+            ["skills.alpha"],
+            provider="agy",
+            store_root=self.store_root,
+            workspace_root=self.root / "agy-run",
+        )
+        self.assertIsNone(agy.plugin_dir)
+        self.assertEqual(agy.root, self.root / "agy-run" / "agy-skills")
+        self.assertTrue((agy.root / ".agents" / "skills" / "alpha" / "SKILL.md").is_file())
+        self.assertEqual(agy.audit[0]["mechanism"], "agy-additional-directory")
+
     def test_recursively_expands_sibling_dependencies(self) -> None:
         source = self.root / "source"
         _write_skill(source, "shared", name="Shared")

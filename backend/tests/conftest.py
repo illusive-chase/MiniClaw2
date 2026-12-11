@@ -52,3 +52,12 @@ def _isolate_miniclaw_home() -> Iterator[None]:
                 os.environ.pop("MINICLAW_PASSCODE", None)
             else:
                 os.environ["MINICLAW_PASSCODE"] = previous_passcode
+
+
+@pytest.fixture(autouse=True)
+def _isolate_agy_config(tmp_path_factory, monkeypatch) -> None:
+    """App startup installs agy's global hook; keep it off ``~/.gemini``."""
+    target = tmp_path_factory.mktemp("agy-config")
+    monkeypatch.setattr(
+        "miniclaw2.providers.agy_hooks.agy_config_dir", lambda: target
+    )

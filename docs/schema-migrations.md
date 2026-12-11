@@ -6,6 +6,12 @@ MiniClaw2 通过发行包内的迁移单元升级持久化数据。当前目标�
 
 ## 使用与维护
 
+v25 增加 `agy` provider，并在已有 `config.json` 中补入
+`agy-gemini-4-neon-high` 与 `agy-gemini-4-neon-xhigh` 预设（`model` 为完整
+agy 模型 ID，不设 effort）。已有同名预设、默认模型、代码审查模型和其他用户
+配置均保留；agy 不能作为代码审查模型。新建存储直接使用包含该预设的初始配置。
+升级按正常存储打开流程执行；v25 的三步支持窗口为 v22–v25。
+
 v24 增加 `tclaude` provider，并在已有 `config.json` 中补入 `tclaude-opus`
 预设（`opus` 别名、`high` effort）。已有同名预设、默认模型、代码审查模型和
 其他用户配置均保留。新建存储直接使用包含该预设的初始配置。

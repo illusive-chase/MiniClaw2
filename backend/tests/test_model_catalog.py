@@ -24,6 +24,8 @@ class ModelCatalogTest(unittest.TestCase):
             {
                 "opus-4-8",
                 "tclaude-opus",
+                "agy-gemini-4-neon-high",
+                "agy-gemini-4-neon-xhigh",
                 "opus-4-7",
                 "gpt-5.6",
                 "gpt-5.6-x",
@@ -42,6 +44,11 @@ class ModelCatalogTest(unittest.TestCase):
         self.assertEqual(default_code_review_model_preset_id(), "gpt-5.6")
 
     def test_active_preset_settings(self) -> None:
+        agy = get_model_preset("agy-gemini-4-neon-high")
+        self.assertEqual(agy.provider, "agy")
+        self.assertEqual(agy.model, "gemini-4-neon-high")
+        self.assertIsNone(agy.reasoning_effort)
+
         tclaude = get_model_preset("tclaude-opus")
         self.assertEqual(tclaude.provider, "tclaude")
         self.assertEqual(tclaude.model, "opus")

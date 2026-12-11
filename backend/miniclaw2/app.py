@@ -110,6 +110,7 @@ from .model_catalog import list_model_presets
 from .path_resolve import LinkBase, resolve_markdown_href
 from .providers.claude_native import hook_runtime
 from .providers.claude_native.hook_installer import install_hooks
+from .providers.agy_hooks import install_agy_hooks
 from .providers.claude_native.paths import default_data_dir
 from .registry import (
     NonNativeNodeError,
@@ -878,7 +879,7 @@ def create_app(
         schedule_all = getattr(registry, "schedule_all", None)
         if schedule_all is not None:
             schedule_all()
-        # Both native CLIs need hooks in their own profile, matching the
+        # Both native Claude CLIs need hooks in their own profile, matching the
         # directory watched by ClaudeNativeSession. Installation is idempotent.
         hook_runtime.ensure_token()
         _set_hook_port_from_env()
@@ -887,6 +888,10 @@ def create_app(
                 install_hooks(default_data_dir(provider) / "settings.json")
             except Exception:  # noqa: BLE001
                 logger.exception("failed to install %s hooks", provider)
+        try:
+            install_agy_hooks()
+        except Exception:  # noqa: BLE001
+            logger.exception("failed to install agy hooks")
         try:
             yield
         finally:

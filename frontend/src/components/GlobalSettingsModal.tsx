@@ -546,9 +546,11 @@ export function GlobalSettingsModal({
                   onChange={(event) => setCodeReview({ model_preset_id: event.target.value })}
                   className={inputClass}
                 >
-                  {presets.filter((preset) => preset.status === "active").map((preset) => (
-                    <option key={preset.id} value={preset.id}>{preset.label}</option>
-                  ))}
+                  {presets
+                    .filter((preset) => preset.status === "active" && preset.provider !== "agy")
+                    .map((preset) => (
+                      <option key={preset.id} value={preset.id}>{preset.label}</option>
+                    ))}
                 </select>
               </Field>
               <div className="mt-3 flex justify-end">
@@ -588,7 +590,7 @@ export function GlobalSettingsModal({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field label="ID"><input value={draft.id} disabled={editingId !== null} onChange={(event) => setDraft({ ...draft, id: event.target.value })} className={inputClass} placeholder="my-model-high" /></Field>
                 <Field label="Label"><input value={draft.label} onChange={(event) => setDraft({ ...draft, label: event.target.value })} className={inputClass} placeholder="My model (High)" /></Field>
-                <Field label="Provider"><select value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as ModelPreset["provider"] })} className={inputClass}><option value="codex">Codex</option><option value="claude">Claude</option><option value="tclaude">TClaude</option></select></Field>
+                <Field label="Provider"><select value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as ModelPreset["provider"] })} className={inputClass}><option value="codex">Codex</option><option value="claude">Claude</option><option value="tclaude">TClaude</option><option value="agy">Antigravity</option></select></Field>
                 <Field label="Model"><input value={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value })} className={inputClass} /></Field>
                 <Field label="Reasoning effort"><input value={draft.reasoning_effort ?? ""} onChange={(event) => setDraft({ ...draft, reasoning_effort: event.target.value || null })} className={inputClass} placeholder="high" /></Field>
                 <Field label="Status"><select value={draft.status} onChange={(event) => setDraft({ ...draft, status: event.target.value as ModelPreset["status"] })} className={inputClass}><option value="active">Active</option><option value="compatibility">Compatibility</option></select></Field>

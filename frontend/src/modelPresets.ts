@@ -38,5 +38,6 @@ export function providerLabel(provider?: string | null): string {
   if (provider === "codex") return "Codex";
   if (provider === "claude") return "Claude";
   if (provider === "tclaude") return "TClaude";
+  if (provider === "agy") return "Antigravity";
   return provider || "-";
 }

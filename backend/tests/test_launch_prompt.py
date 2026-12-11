@@ -382,6 +382,15 @@ class QaModeBlockTests(unittest.TestCase):
         node.qa_mode = False
         self.assertEqual(build_qa_mode_block(node, provider="tclaude"), "")
 
+    def test_agy_block_points_at_its_native_ask_question_tool(self) -> None:
+        node = _agent_node()
+        node.qa_mode = True
+        block = build_qa_mode_block(node, provider="agy")
+        self.assertIn("ask_question", block)
+        self.assertNotIn("AskUserQuestion", block)
+        node.qa_mode = False
+        self.assertEqual(build_qa_mode_block(node, provider="agy"), "")
+
     def test_composition_includes_and_omits_the_block(self) -> None:
         from miniclaw2.runner import _compose_launch_instructions
 

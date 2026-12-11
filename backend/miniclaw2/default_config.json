@@ -27,6 +27,28 @@
       "status": "active"
     },
     {
+      "id": "agy-gemini-4-neon-high",
+      "label": "Gemini 4 Neon (High)",
+      "provider": "agy",
+      "model": "gemini-4-neon-high",
+      "description": "Antigravity CLI preset for Gemini 4 Neon with high reasoning.",
+      "model_provider": null,
+      "service_tier": null,
+      "reasoning_effort": null,
+      "status": "active"
+    },
+    {
+      "id": "agy-gemini-4-neon-xhigh",
+      "label": "Gemini 4 Neon (XHigh)",
+      "provider": "agy",
+      "model": "gemini-4-neon-xhigh",
+      "description": "Antigravity CLI preset for Gemini 4 Neon with xhigh reasoning.",
+      "model_provider": null,
+      "service_tier": null,
+      "reasoning_effort": null,
+      "status": "active"
+    },
+    {
       "id": "opus-4-8",
       "label": "Claude Opus 4.8 (1M)",
       "provider": "claude",

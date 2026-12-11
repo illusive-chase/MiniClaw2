@@ -422,6 +422,8 @@ def materialize_agent_skills(
         mechanism = "claude-plugin-dir"
     elif provider == "codex":
         mechanism = "codex-extra-roots"
+    elif provider == "agy":
+        mechanism = "agy-additional-directory"
     else:
         mechanism = f"unsupported-{provider}"
     resolved: list[tuple[dict[str, Any], Path, dict[str, Any]]] = []
@@ -469,12 +471,19 @@ def materialize_agent_skills(
         return result
 
     try:
-        if provider not in {"claude", "tclaude"}:
+        if provider == "agy":
+            # agy discovers ``.agents/skills/<name>/SKILL.md`` under every
+            # directory passed as an ACP ``additionalDirectories`` entry.
+            target_root = workspace_root / "agy-skills"
+            skills_target = target_root / ".agents" / "skills"
+            result.root = target_root
+        elif provider in {"claude", "tclaude"}:
+            target_root = workspace_root / "skill-plugin"
+            skills_target = target_root / "skills"
+            result.root = target_root
+            result.plugin_dir = target_root
+        else:
             raise SkillError(f"unsupported skill provider: {provider}")
-        target_root = workspace_root / "skill-plugin"
-        skills_target = target_root / "skills"
-        result.root = target_root
-        result.plugin_dir = target_root
         skills_target.mkdir(parents=True, exist_ok=True)
         for _selection, source, audit in resolved:
             try:

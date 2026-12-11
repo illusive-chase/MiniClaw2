@@ -388,7 +388,7 @@ export type TemplateNodeSpec = {
 };
 
 export type NodeKind = "agent" | "op" | "verifier";
-export type AgentProvider = "claude" | "tclaude" | "codex";
+export type AgentProvider = "claude" | "tclaude" | "codex" | "agy";
 export type ModelPreset = {
   id: string;
   label: string;
