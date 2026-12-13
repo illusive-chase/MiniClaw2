@@ -392,6 +392,8 @@ class SessionInfo(BaseModel):
     git_positions: dict[str, GitPosition] = Field(default_factory=dict)
     lane_positions: dict[str, LanePosition] = Field(default_factory=dict)
     context_positions: dict[str, NodePosition] = Field(default_factory=dict)
+    # Library entries the user parked on the canvas without binding them.
+    context_pins: list[str] = Field(default_factory=list)
     # Runtime capabilities are explicit so clients can hide controls that the
     # selected persistence mode cannot support on this host.
     persistence_mode: ProjectPersistenceMode = ProjectPersistenceMode.DURABLE
@@ -457,6 +459,10 @@ class UpdateContextLayoutRequest(BaseModel):
 
     updates: dict[ContextNodeId, NodePosition] = Field(default_factory=dict)
     remove: list[ContextNodeId] = Field(default_factory=list)
+    # Library entries parked on the canvas: a drop with no node under the
+    # cursor keeps the entry visible as a card instead of discarding it.
+    pin: list[str] = Field(default_factory=list)
+    unpin: list[str] = Field(default_factory=list)
 
 
 class BindProjectRequest(BaseModel):
@@ -2090,7 +2096,7 @@ def create_app(
         "/sessions",
         response_model=list[SessionInfo],
         response_model_exclude={
-            "__all__": {"node_positions", "git_positions", "lane_positions", "context_positions"}
+            "__all__": {"node_positions", "git_positions", "lane_positions", "context_positions", "context_pins"}
         },
     )
     def list_sessions() -> list[SessionInfo]:
@@ -2431,7 +2437,13 @@ def create_app(
     @app.patch("/sessions/{sid}/context-layout", response_model=SessionInfo)
     def update_context_layout(sid: str, req: UpdateContextLayoutRequest) -> SessionInfo:
         try:
-            project = registry.update_context_layout(sid, req.updates, remove=req.remove)
+            project = registry.update_context_layout(
+                sid,
+                req.updates,
+                remove=req.remove,
+                pin=req.pin,
+                unpin=req.unpin,
+            )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         if project is None:
@@ -3778,6 +3790,7 @@ def _session_info(
         git_positions=registry.store.read_git_positions(project.id) if include_positions else {},
         lane_positions=registry.store.read_lane_positions(project.id) if include_positions else {},
         context_positions=registry.store.read_context_positions(project.id) if include_positions else {},
+        context_pins=registry.store.read_context_pins(project.id) if include_positions else [],
         persistence_mode=project.persistence_mode,
         capabilities=(
             {

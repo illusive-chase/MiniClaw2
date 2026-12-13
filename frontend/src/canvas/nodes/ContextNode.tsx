@@ -24,6 +24,7 @@ function ContextNodeImpl({ id, data, selected }: NodeProps<ContextNodeData>) {
     title,
     usedByNodeIds,
     attachedSkills,
+    pinned,
   } = data;
   const isProject = scope === "project-root";
   const isPrinciple = kind === "principle";
@@ -45,6 +46,8 @@ function ContextNodeImpl({ id, data, selected }: NodeProps<ContextNodeData>) {
     path,
     loadedCount > 0
       ? `${chars} chars · loaded by ${loadedCount} run${loadedCount === 1 ? "" : "s"}`
+      : pinned
+      ? "已放在画布上，未绑定：长按底部链接按钮拖到草稿节点即可绑定"
       : "declared on a pending node",
     isSkill && loadedCount > 0
       ? `used by ${usedByNodeIds?.length ?? 0} run${usedByNodeIds?.length === 1 ? "" : "s"}`
@@ -100,7 +103,11 @@ function ContextNodeImpl({ id, data, selected }: NodeProps<ContextNodeData>) {
               </span>
             )}
             <span className="truncate">
-              {loadedCount > 0 ? `loaded by ${loadedCount}` : "declared"}
+              {loadedCount > 0
+                ? `loaded by ${loadedCount}`
+                : pinned
+                ? "未绑定"
+                : "declared"}
             </span>
           </div>
         </div>
@@ -112,6 +119,8 @@ function ContextNodeImpl({ id, data, selected }: NodeProps<ContextNodeData>) {
             entryId={bindEntryId}
           />
         )}
+
+        {pinned && bindEntryId && <UnpinButton entryId={bindEntryId} />}
 
         {/* Read (loads) exits from the left. */}
         <Handle
@@ -175,7 +184,7 @@ function ContextNodeImpl({ id, data, selected }: NodeProps<ContextNodeData>) {
           </span>
         </div>
         <div className="mt-auto text-[9.5px] text-ink-muted">
-          {loadedCount > 0 ? `loaded by ${loadedCount}` : "declared"}
+          {loadedCount > 0 ? `loaded by ${loadedCount}` : pinned ? "未绑定" : "declared"}
         </div>
       </div>
 
@@ -186,6 +195,8 @@ function ContextNodeImpl({ id, data, selected }: NodeProps<ContextNodeData>) {
           entryId={bindEntryId}
         />
       )}
+
+      {pinned && bindEntryId && <UnpinButton entryId={bindEntryId} />}
 
       {/* Read (loads) exits from the left. */}
       <Handle
@@ -221,6 +232,17 @@ function useContextBindingEnabled(): boolean {
     () => canBindContext,
     () => canBindContext,
   );
+}
+
+/* Removing a card the user parked on the canvas is view state only: it drops
+ * the pin, never the binding. Published by the canvas shell the same way the
+ * bind affordance is, so a read-only canvas renders no remove control. */
+let removePinnedCard: ((entryId: string) => void) | null = null;
+
+export function setPinnedCardRemoval(
+  handler: ((entryId: string) => void) | null,
+): void {
+  removePinnedCard = handler;
 }
 
 /* The bind handle on a principle or skill card.
@@ -268,6 +290,32 @@ function BindButton({
       }
     >
       <LinkGlyph />
+    </button>
+  );
+}
+
+/* Removes a parked card. Only cards the user dropped onto the canvas render
+ * it: observed/declared cards are derived from state and would come straight
+ * back, so a remove control there would be a lie. */
+function UnpinButton({ entryId }: { entryId: string }) {
+  return (
+    <button
+      type="button"
+      onClick={(event) => {
+        event.stopPropagation();
+        removePinnedCard?.(entryId);
+      }}
+      onMouseDown={(event) => event.stopPropagation()}
+      title="从画布移除这张卡片（已绑定的节点不受影响）"
+      aria-label="从画布移除这张卡片"
+      className={
+        "nodrag absolute -right-2 -top-2 z-20 inline-flex h-5 w-5 items-center justify-center "
+        + "rounded-full border border-line bg-surface-raised text-[11px] leading-none text-ink-muted "
+        + "shadow-card opacity-0 transition hover:border-state-error/60 hover:text-state-error "
+        + "group-hover:opacity-100 focus-visible:opacity-100"
+      }
+    >
+      ×
     </button>
   );
 }

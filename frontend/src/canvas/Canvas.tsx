@@ -95,7 +95,7 @@ import {
   type WiringDrag,
 } from "./wiringDragStore";
 import { canBindContextToNode, type ContextEntryKind } from "./contextWiring";
-import { setContextBindingEnabled } from "./nodes/ContextNode";
+import { setContextBindingEnabled, setPinnedCardRemoval } from "./nodes/ContextNode";
 import { ErrorTerminalNode } from "./nodes/ErrorTerminalNode";
 import { ArtifactNode } from "./nodes/ArtifactNode";
 import { CommitNode } from "./nodes/CommitNode";
@@ -257,6 +257,17 @@ export type CanvasProps = {
    */
   onAttachPrincipleToVirtual?: (virtualNodeId: string, principleId: string) => void;
   onAttachSkillToVirtual?: (virtualNodeId: string, skillId: string) => void;
+  /** Library entries parked on the canvas as cards (``principles.<slug>`` /
+   * ``skills.<slug>``). They render even with no binding, so their wire can
+   * attach them once a draft exists. */
+  contextPins?: string[];
+  onPlaceContextEntry?: (
+    kind: "principle" | "skill",
+    entryId: string,
+    position: { x: number; y: number },
+  ) => void;
+  /** Removes one of those parked cards. */
+  onUnpinContextEntry?: (entryId: string) => void;
   /** Whether principle/skill cards on the canvas offer the long-press bind
    * wire. False for read-only viewers. */
   canBindContext?: boolean;
@@ -328,6 +339,9 @@ function CanvasInner({
   onTemplateDrop,
   onAttachPrincipleToVirtual,
   onAttachSkillToVirtual,
+  contextPins = [],
+  onPlaceContextEntry,
+  onUnpinContextEntry,
   canBindContext = false,
   canMutateNode = () => false,
   canMutateGitLayout = false,
@@ -476,6 +490,7 @@ function CanvasInner({
         canMutateLaneLayout,
         contextPositions: filterContextPositions(nodePositionsRef.current),
         canMutateContextLayout,
+        contextPins,
         canMutateNode,
         contextBundlesByNodeId,
         knownPlanspaceIds,
@@ -515,6 +530,7 @@ function CanvasInner({
       canMutateGitLayout,
       canMutateLaneLayout,
       canMutateContextLayout,
+      contextPins,
       commitPositionTransfer,
     ],
   );
@@ -689,6 +705,14 @@ function CanvasInner({
     setContextBindingEnabled(canBindContext);
   }, [canBindContext]);
   useEffect(() => () => setContextBindingEnabled(false), []);
+
+  /* Same publication for removing a card the user parked on the canvas. Cards
+   * render the remove affordance from their own `pinned` flag; this only
+   * supplies the action, so a read-only canvas simply has none. */
+  useEffect(() => {
+    setPinnedCardRemoval(onUnpinContextEntry ?? null);
+    return () => setPinnedCardRemoval(null);
+  }, [onUnpinContextEntry]);
 
   /* One entry point for both kinds, routed to the same attach handlers the
    * library drop uses, so the write and its last-moment checks stay in App. */
@@ -1704,10 +1728,29 @@ function CanvasInner({
         }
         cursor = cursor.parentElement;
       }
+      /* Park a library entry as a card centered on the cursor. Same 8px grid
+       * the canvas snaps nodes to, so the card's saved position matches what
+       * the layout would produce after a manual drag. */
+      const placeLibraryEntryAtPointer = (
+        kind: "principle" | "skill",
+        entryId: string,
+      ) => {
+        if (!onPlaceContextEntry) return;
+        const flow = screenToFlowPosition({
+          x: event.clientX,
+          y: event.clientY,
+        });
+        const snap = (value: number) => Math.round(value / 8) * 8;
+        onPlaceContextEntry(kind, entryId, {
+          x: snap(flow.x - 80),
+          y: snap(flow.y - 35),
+        });
+      };
       if (principleId) {
         /* Principles are attach-to-virtual only. Dropping on the pane, a
-         * running agent, an op node, or a context tile is a no-op — the
-         * cursor gives no feedback, but the drop is simply ignored. */
+         * running agent, an op node, or a context tile cannot bind anything,
+         * so the entry is parked on the canvas as a card instead: it stays
+         * visible (and wireable) until a draft node exists. */
         if (anchorNode?.type === "agent") {
           const data = anchorNode.data as import("./layout").AgentNodeData;
           if (
@@ -1716,8 +1759,10 @@ function CanvasInner({
             extraPrinciplesAvailable(nodeClassification(data.node))
           ) {
             onAttachPrincipleToVirtual?.(data.node.id, principleId);
+            return;
           }
         }
+        placeLibraryEntryAtPointer("principle", principleId);
         return;
       }
       if (skillId) {
@@ -1725,13 +1770,22 @@ function CanvasInner({
           const data = anchorNode.data as import("./layout").AgentNodeData;
           if (data.node.state === "virtual" && !data.node.obsolete_reason) {
             onAttachSkillToVirtual?.(data.node.id, skillId);
+            return;
           }
         }
+        placeLibraryEntryAtPointer("skill", skillId);
         return;
       }
       onTemplateDrop?.(templateSlug, anchorAgentId, anchorSinkNodeIds);
     },
-    [built.rfNodes, onTemplateDrop, onAttachPrincipleToVirtual, onAttachSkillToVirtual],
+    [
+      built.rfNodes,
+      onTemplateDrop,
+      onAttachPrincipleToVirtual,
+      onAttachSkillToVirtual,
+      onPlaceContextEntry,
+      screenToFlowPosition,
+    ],
   );
 
   return (

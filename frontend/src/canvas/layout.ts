@@ -63,6 +63,9 @@ export type ContextNodeData = {
   usedByNodeIds?: string[];
   /** skills auto-attached with this skill, folded into this tile (skill tiles only) */
   attachedSkills?: AttachedSkillDisplay[];
+  /** True for a card the user parked on the canvas: it has no binding yet, but
+   * its own wire can attach it to a virtual node. */
+  pinned?: boolean;
 };
 
 export type AttachedSkillDisplay = {
@@ -710,6 +713,9 @@ export type BuildGraphArgs = {
   canMutateLaneLayout?: boolean;
   contextPositions?: Record<string, NodePosition>;
   canMutateContextLayout?: boolean;
+  /** Library entries the user dropped onto the canvas without binding them.
+   * Each one renders as a card so it can be wired to a node later. */
+  contextPins?: string[];
   canMutateNode?: (nodeId: string) => boolean;
   /** per-node context bundles, keyed by node id, used to materialize context + loads edges */
   contextBundlesByNodeId: Record<string, ContextBundleSources | null | undefined>;
@@ -985,6 +991,7 @@ export function buildGraph(args: BuildGraphArgs): BuildGraphResult {
     canMutateLaneLayout = false,
     contextPositions: suppliedContextPositions = {},
     canMutateContextLayout = false,
+    contextPins = [],
     canMutateNode = () => false,
     contextBundlesByNodeId,
     knownPlanspaceIds,
@@ -1836,6 +1843,8 @@ export function buildGraph(args: BuildGraphArgs): BuildGraphResult {
       string,
       { title: string; reason: "dependency" | "package"; usedBy: Set<string> }
     >;
+    /** dropped onto the canvas by the user, with no binding yet */
+    pinned?: boolean;
   };
   const ctxAgg = new Map<string, CtxAggregate>();
   for (const [ownerId, bundle] of Object.entries(contextBundlesByNodeId)) {
@@ -2014,6 +2023,43 @@ export function buildGraph(args: BuildGraphArgs): BuildGraphResult {
     }
   }
 
+  /* Cards the user parked on the canvas by dropping them there. A pin is view
+   * state: it neither binds the entry to a node nor records a load, it only
+   * keeps the card visible so its own wire can do the binding later. Unknown
+   * ids (entry deleted from the library) simply produce no card. */
+  for (const raw of contextPins) {
+    const pin = typeof raw === "string" ? raw.trim() : "";
+    if (!pin) continue;
+    if (pin.startsWith("principles.")) {
+      const principle = principleById.get(pin);
+      if (!principle) continue;
+      const path = `${principle.path}/CONTEXT.md`;
+      const key = contextIdentityKey("contextspace", "principle", path);
+      let aggregate = ctxAgg.get(key);
+      if (!aggregate) {
+        aggregate = {
+          identityKey: key,
+          scope: "contextspace",
+          kind: "principle",
+          path,
+          chars: 0,
+          loadedBy: new Set(),
+          declaredBy: new Set(),
+          usedBy: new Set(),
+          plugId: pin,
+          title: principle.title,
+        };
+        ctxAgg.set(key, aggregate);
+      }
+      aggregate.pinned = true;
+      continue;
+    }
+    if (pin.startsWith("skills.")) {
+      const aggregate = ensureSkillAggregate(pin);
+      if (aggregate) aggregate.pinned = true;
+    }
+  }
+
   /* Three placement regimes for ctx tiles:
    *   - Project-root scope → neutral top stripe (project-wide reference).
    *   - plugId names a known planspace → joins that lane as a child, so
@@ -2102,6 +2148,7 @@ export function buildGraph(args: BuildGraphArgs): BuildGraphResult {
         title: agg.title ?? null,
         usedByNodeIds: Array.from(agg.usedBy),
         ...(attachedSkills ? { attachedSkills } : {}),
+        ...(agg.pinned ? { pinned: true } : {}),
       },
       ...(parentNode ? { parentNode, extent } : {}),
     });

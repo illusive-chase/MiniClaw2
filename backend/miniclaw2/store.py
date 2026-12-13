@@ -119,6 +119,27 @@ def _root() -> Path:
     return Path(base).expanduser() if base else Path.home() / ".miniclaw2"
 
 
+_CONTEXT_PIN_PREFIXES = ("principles.", "skills.")
+_CONTEXT_PIN_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
+
+
+def _normalize_context_pin(raw: Any) -> str | None:
+    """Canonical ``kind.slug`` for a card parked on the canvas, or None.
+
+    The slug rule matches the library's own kebab-case convention, so a pin can
+    never smuggle a path separator or traversal into a layout lookup.
+    """
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    for prefix in _CONTEXT_PIN_PREFIXES:
+        if not value.startswith(prefix):
+            continue
+        slug = value[len(prefix):]
+        return value if _CONTEXT_PIN_SLUG.fullmatch(slug) else None
+    return None
+
+
 @storage_methods
 class Store:
     """Filesystem-backed store with a per-project node-owner path index."""
@@ -820,14 +841,23 @@ class Store:
         self.sync.schedule_commit(f"更新方向位置 {pid}")
         return merged
 
-    def read_context_positions(self, pid: str) -> dict[str, NodePosition]:
-        path = self._project_file(pid).parent / "context-layout.json"
+    def _context_layout_path(self, pid: str) -> Path:
+        return self._project_file(pid).parent / "context-layout.json"
+
+    def _read_context_layout(self, pid: str) -> ContextLayout:
+        path = self._context_layout_path(pid)
         if not path.exists():
-            return {}
+            return ContextLayout(schema_version=1, nodes={})
         try:
-            return ContextLayout.model_validate(self._read_json(path)).nodes
+            return ContextLayout.model_validate(self._read_json(path))
         except (OSError, ValueError) as exc:
             raise MigrationError("migration_failed", str(exc), path) from exc
+
+    def read_context_positions(self, pid: str) -> dict[str, NodePosition]:
+        return self._read_context_layout(pid).nodes
+
+    def read_context_pins(self, pid: str) -> list[str]:
+        return list(self._read_context_layout(pid).pinned)
 
     def update_context_positions(
         self, pid: str, updates: dict[str, NodePosition], remove: list[str],
@@ -837,14 +867,50 @@ class Store:
             raise ValueError("项目未绑定到本机，不能修改上下文位置")
         validated = ContextLayout(schema_version=1, nodes=updates).nodes
         ContextLayout(schema_version=1, nodes={key: NodePosition(x=0, y=0, space="canvas") for key in remove})
-        merged = self.read_context_positions(pid)
+        layout = self._read_context_layout(pid)
+        merged = dict(layout.nodes)
         merged.update(validated)
         for node_id in remove:
             merged.pop(node_id, None)
-        atomic_json(self._project_file(pid).parent / "context-layout.json",
-                    ContextLayout(schema_version=1, nodes=merged).model_dump())
+        atomic_json(
+            self._context_layout_path(pid),
+            ContextLayout(
+                schema_version=1, nodes=merged, pinned=list(layout.pinned)
+            ).model_dump(),
+        )
         self.sync.schedule_commit(f"更新上下文位置 {pid}")
         return merged
+
+    def update_context_pins(
+        self, pid: str, pin: list[str], unpin: list[str],
+    ) -> list[str]:
+        """Add/remove entries the user parked on the canvas.
+
+        A pin only says "show this entry as a card"; binding it to a node is a
+        separate node write. Unknown entries are filtered by the client (which
+        owns the library list); here they are only checked for shape so a
+        malformed id can never reach a layout lookup.
+        """
+        self.assert_writable()
+        if not self.is_bound_here(pid):
+            raise ValueError("项目未绑定到本机，不能修改画布卡片")
+        layout = self._read_context_layout(pid)
+        pinned = [entry for entry in layout.pinned if entry not in unpin]
+        for raw in pin:
+            entry = _normalize_context_pin(raw)
+            if entry is None:
+                raise ValueError(f"unknown library entry: {raw!r}")
+            if entry not in pinned:
+                pinned.append(entry)
+        atomic_json(
+            self._context_layout_path(pid),
+            ContextLayout(
+                schema_version=1, nodes=dict(layout.nodes), pinned=pinned
+            ).model_dump(),
+        )
+        self.sync.schedule_commit(f"更新画布卡片 {pid}")
+        return pinned
+
 
     def update_node_positions(
         self,

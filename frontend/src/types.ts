@@ -249,6 +249,8 @@ export type SessionInfo = {
   git_positions?: Record<string, NodePosition>;
   lane_positions?: Record<string, NodePosition>;
   context_positions?: Record<string, NodePosition>;
+  /** Library entries parked on the canvas as cards, in drop order. */
+  context_pins?: string[];
   persistence_mode?: "durable" | "ephemeral" | "remote";
   capabilities?: Record<string, boolean>;
   remote?: {

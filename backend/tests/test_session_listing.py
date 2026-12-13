@@ -97,6 +97,9 @@ class SessionListingTests(unittest.TestCase):
         for field, positions in expected.items():
             self.assertNotIn(field, listed)
             self.assertEqual(detail.pop(field), positions)
+        # Parked canvas cards are view state like positions: detail only.
+        self.assertNotIn("context_pins", listed)
+        self.assertEqual(detail.pop("context_pins"), [])
         self.assertEqual(detail, listed)
 
     def test_gzip_round_trip_preserves_large_json_and_cors(self) -> None:

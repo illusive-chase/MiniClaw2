@@ -101,10 +101,30 @@ try {
     assert.equal(input, "/sessions/project/context-layout");
     assert.equal(init?.method, "PATCH");
     assert.equal(init?.keepalive, true);
-    assert.deepEqual(JSON.parse(init?.body as string), { updates: savedContexts, remove: [] });
+    assert.deepEqual(JSON.parse(init?.body as string), {
+      updates: savedContexts,
+      remove: [],
+      pin: [],
+      unpin: [],
+    });
     return new Response(JSON.stringify({ id: "project", context_positions: savedContexts }));
   };
   assert.deepEqual((await updateContextLayout("project", savedContexts)).context_positions, savedContexts);
+  /* Parked cards ride the same request: pins/unpins are serialized verbatim
+   * alongside positions so the backend can write both in one round trip. */
+  globalThis.fetch = async (_input, init) => {
+    assert.deepEqual(JSON.parse(init?.body as string), {
+      updates: {},
+      remove: [],
+      pin: ["principles.careful"],
+      unpin: ["skills.search"],
+    });
+    return new Response(JSON.stringify({ id: "project", context_pins: ["principles.careful"] }));
+  };
+  assert.deepEqual(
+    (await updateContextLayout("project", {}, [], ["principles.careful"], ["skills.search"])).context_pins,
+    ["principles.careful"],
+  );
 } finally {
   globalThis.fetch = originalFetch;
 }

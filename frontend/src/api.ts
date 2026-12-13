@@ -1258,11 +1258,13 @@ export async function updateContextLayout(
   sessionId: string,
   updates: Record<string, NodePosition> = {},
   remove: string[] = [],
+  pin: string[] = [],
+  unpin: string[] = [],
 ): Promise<SessionInfo> {
   const res = await fetch(`/sessions/${sessionId}/context-layout`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ updates, remove }),
+    body: JSON.stringify({ updates, remove, pin, unpin }),
     keepalive: true,
   });
   if (!res.ok) throw new Error(`保存上下文位置失败：${res.status}`);

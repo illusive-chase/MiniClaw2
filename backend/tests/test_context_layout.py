@@ -100,3 +100,30 @@ def test_context_deletion_requires_agreement(tmp_path: Path, deleted_side: str, 
     else:
         with pytest.raises(MigrationError, match="上下文位置冲突"):
             check_context_layout_conflicts(roots["base"], roots["local"], roots["remote"])
+
+
+def test_context_pins_round_trip_without_clobbering_positions(tmp_path: Path) -> None:
+    """A pin is view state for a card parked on the canvas.
+
+    It shares ``context-layout.json`` with positions, so either write must keep
+    the other; the id shape check keeps a pin from steering a layout lookup.
+    """
+    store = Store(tmp_path)
+    project = store.create_project(Project(root_path=str(tmp_path)))
+    assert store.read_context_pins(project.id) == []
+    pinned = store.update_context_pins(
+        project.id, ["principles.careful", "skills.search"], []
+    )
+    assert pinned == ["principles.careful", "skills.search"]
+    # Dropping the same entry again moves its card; it does not stack.
+    assert store.update_context_pins(project.id, ["principles.careful"], []) == pinned
+
+    store.update_context_positions(project.id, {CONTEXT: NodePosition(**POSITION)}, [])
+    assert store.read_context_pins(project.id) == pinned
+    assert store.update_context_pins(project.id, [], ["principles.careful"]) == ["skills.search"]
+    assert store.read_context_positions(project.id) == {CONTEXT: NodePosition(**POSITION)}
+    assert Store(tmp_path).read_context_pins(project.id) == ["skills.search"]
+
+    for bad in ("../principles/escape", "principles.", "principles.Bad_Slug", "skills"):
+        with pytest.raises(ValueError, match="unknown library entry"):
+            store.update_context_pins(project.id, [bad], [])

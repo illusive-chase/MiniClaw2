@@ -286,6 +286,11 @@ class ContextLayout(BaseModel):
 
     schema_version: StrictInt = Field(ge=1, le=1)
     nodes: dict[ContextNodeId, NodePosition]
+    # Library entries (``principles.<slug>`` / ``skills.<slug>``) the user
+    # dropped onto the canvas without binding them to a node. They render as
+    # cards so the canvas can hold a library entry before there is any draft
+    # to attach it to; the card's own wire is what eventually binds it.
+    pinned: list[str] = Field(default_factory=list)
 
 
 class Project(BaseModel):

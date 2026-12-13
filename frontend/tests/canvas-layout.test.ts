@@ -576,6 +576,51 @@ function testBindingDrivenContextTiles(): void {
   assert.equal(contextNodes(hidden).length, 0);
 }
 
+/* A library entry dropped where no draft can take it is parked on the canvas:
+ * the card exists before any binding, carries the plug id its wire needs, and
+ * materializes nothing else (no loads edge). */
+function testPinnedContextCardsRenderWithoutBindings(): void {
+  const pinnedOnly = buildGraph(args({
+    nodes: [],
+    contextPins: [principle.id, skill.id],
+  }));
+  const cards = contextNodes(pinnedOnly);
+  assert.equal(cards.length, 2);
+  assert.equal(cards.every((card) => card.data.pinned === true), true);
+  assert.equal(
+    cards.find((card) => card.data.kind === "principle")?.data.plugId,
+    principle.id,
+  );
+  assert.equal(
+    cards.find((card) => card.data.kind === "skill")?.data.plugId,
+    skill.id,
+  );
+  assert.equal(pinnedOnly.rfEdges.some((edge) => edge.type === "loads"), false);
+
+  /* A pin names a library entry, not a path: unknown ids draw nothing. */
+  const unknown = buildGraph(args({
+    nodes: [],
+    contextPins: ["principles.deleted", "skills.", "../escape"],
+  }));
+  assert.equal(contextNodes(unknown).length, 0);
+
+  /* Pinning an entry that is also declared keeps one card and gains the
+   * declared loads edge, so placing it first then wiring it is coherent. */
+  const declaredAndPinned = buildGraph(args({
+    nodes: [node("draft", {
+      state: "virtual",
+      pending_extra_principles: [principle.id],
+    })],
+    contextPins: [principle.id],
+  }));
+  assert.equal(contextNodes(declaredAndPinned).length, 1);
+  assert.equal(contextNodes(declaredAndPinned)[0].data.pinned, true);
+  assert.equal(
+    declaredAndPinned.rfEdges.find((edge) => edge.type === "loads")?.data?.relation,
+    "declared",
+  );
+}
+
 function testFloatingContextDoesNotOverlapFirstLane(): void {
   const run = node("run", { planspace_id: "planspaces.alpha" });
   const principlePath = `${principle.path}/CONTEXT.md`;
@@ -2414,6 +2459,7 @@ testCommitBranchesUseParentsAndColumns();
 testPeerCommitRowsFollowVisibleParents();
 testEpochLinksAndHoverGroups();
 testBindingDrivenContextTiles();
+testPinnedContextCardsRenderWithoutBindings();
 testFloatingContextDoesNotOverlapFirstLane();
 testPlanspaceChildrenHaveOneSidedExtent();
 testSvgArtifactGetsACanvasNode();

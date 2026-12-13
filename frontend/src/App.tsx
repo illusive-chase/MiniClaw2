@@ -62,6 +62,7 @@ import {
 } from "./canvas/Canvas";
 import {
   artifactNodeId,
+  contextIdentityKey,
   nodeLaneResolver,
   resolveNodePlanspaceId,
   templateGroupNodeId,
@@ -1827,6 +1828,56 @@ export function App() {
       });
     },
     [canMutateCanvasNode, updateVirtualNode],
+  );
+
+  /* Dropping a library entry where no draft node can take it parks the entry
+   * on the canvas as a card: view state, not a binding. The card stays visible
+   * (and wireable) until a draft exists; its own wire performs the attach. */
+  const placeContextEntry = useCallback(
+    (
+      kind: "principle" | "skill",
+      entryId: string,
+      position: { x: number; y: number },
+    ) => {
+      if (!session?.id || readOnly) return;
+      const entry =
+        kind === "principle"
+          ? principles.find((item) => item.id === entryId)
+          : skills.find((item) => item.id === entryId);
+      if (!entry) return;
+      const path = `${entry.path}/${kind === "principle" ? "CONTEXT.md" : "SKILL.md"}`;
+      const ctxId = `ctx:${contextIdentityKey("contextspace", kind, path)}`;
+      void updateContextLayout(
+        session.id,
+        { [ctxId]: { x: position.x, y: position.y, space: "canvas" } },
+        [],
+        [entryId],
+        [],
+      )
+        .then((info) =>
+          setSession((current) =>
+            current && current.id === info.id ? { ...current, ...info } : current,
+          ),
+        )
+        .catch((err) => setSessionContextSpaceError(String(err)));
+    },
+    [principles, readOnly, session?.id, skills],
+  );
+
+  /* Dropping the card again is idempotent; removing it only drops the pin, so
+   * an already-bound entry keeps its declared card and loads edge. */
+  const unpinContextEntry = useCallback(
+    (entryId: string) => {
+      if (!session?.id || readOnly) return;
+      void updateContextLayout(session.id, {}, [], [], [entryId])
+        .then((info) =>
+          setSession((current) =>
+            current && current.id === info.id ? { ...current, ...info } : current,
+          ),
+        )
+        .catch((err) => setSessionContextSpaceError(String(err)));
+    },
+    [readOnly, session?.id],
   );
 
   /* The library preview modal's attach button targets whatever virtual node is
@@ -3832,6 +3883,9 @@ export function App() {
               onTemplateDrop={onTemplateDrop}
               onAttachPrincipleToVirtual={handleAttachPrincipleToVirtual}
               onAttachSkillToVirtual={handleAttachSkillToVirtual}
+              contextPins={session?.context_pins ?? []}
+              onPlaceContextEntry={placeContextEntry}
+              onUnpinContextEntry={readOnly ? undefined : unpinContextEntry}
               canBindContext={!readOnly}
               canMutateNode={canMutateCanvasNode}
               canMutateGitLayout={!readOnly && session?.capabilities?.git_review !== false}
