@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 from miniclaw2.domain import ContextLayout, Node, NodePosition, Project
-from miniclaw2.git_layout import check_context_layout_conflicts
+from miniclaw2.git_layout import merge_context_layouts
 from miniclaw2.migrations.errors import MigrationError
 from miniclaw2.migrations.transaction import atomic_json
 from miniclaw2.migrations.validation import validate
@@ -70,23 +71,92 @@ def test_context_layout_is_validated_in_shared_tree(tmp_path: Path) -> None:
         validate(tmp_path)
 
 
-def test_context_sync_coordinates_are_atomic(tmp_path: Path) -> None:
-    roots = [tmp_path / name for name in ("base", "local", "remote")]
+def read_context_layout(root: Path) -> dict[str, object]:
+    return json.loads((root / "projects/project/context-layout.json").read_text())
+
+
+def test_concurrent_context_coordinate_prefers_merging_side_atomically(tmp_path: Path) -> None:
+    base, local, remote = (tmp_path / name for name in ("base", "local", "remote"))
     relative = "projects/project/context-layout.json"
-    for root, position in zip(roots, [POSITION, {**POSITION, "x": 90}, {**POSITION, "y": 100}]):
+    for root, position in ((base, POSITION), (local, {**POSITION, "x": 90}), (remote, {**POSITION, "y": 100})):
         atomic_json(root / "projects/project/project.json", {"id": "project"})
         atomic_json(root / relative, {"schema_version": 1, "nodes": {CONTEXT: position}})
-    with pytest.raises(MigrationError, match="上下文位置冲突"):
-        check_context_layout_conflicts(*roots)
-    atomic_json(roots[2] / relative, {"schema_version": 1, "nodes": {CONTEXT: POSITION, LANE_CONTEXT: POSITION}})
-    check_context_layout_conflicts(*roots)
-    atomic_json(roots[2] / relative, {"schema_version": 1, "nodes": {CONTEXT: {**POSITION, "x": 90}}})
-    check_context_layout_conflicts(*roots)
+    merge_context_layouts(base, local, remote)
+    expected = {CONTEXT: {**POSITION, "x": 90}}
+    assert read_context_layout(local)["nodes"] == expected
+    assert read_context_layout(remote)["nodes"] == expected
+
+
+def test_disjoint_context_changes_and_pins_are_combined(tmp_path: Path) -> None:
+    base, local, remote = (tmp_path / name for name in ("base", "local", "remote"))
+    relative = "projects/project/context-layout.json"
+    for root in (base, local, remote):
+        atomic_json(root / "projects/project/project.json", {"id": "project"})
+    atomic_json(base / relative, {
+        "schema_version": 1,
+        "nodes": {CONTEXT: POSITION},
+        "pinned": ["principles.keep", "principles.drop-local", "skills.drop-remote"],
+    })
+    atomic_json(local / relative, {
+        "schema_version": 1,
+        "nodes": {CONTEXT: {**POSITION, "x": 90}},
+        "pinned": ["principles.keep", "skills.drop-remote", "principles.local-add"],
+    })
+    atomic_json(remote / relative, {
+        "schema_version": 1,
+        "nodes": {CONTEXT: POSITION, LANE_CONTEXT: POSITION},
+        "pinned": ["principles.keep", "principles.drop-local", "skills.remote-add"],
+    })
+    merge_context_layouts(base, local, remote)
+    expected_nodes = {CONTEXT: {**POSITION, "x": 90}, LANE_CONTEXT: POSITION}
+    expected_pinned = ["principles.keep", "principles.local-add", "skills.remote-add"]
+    for root in (local, remote):
+        payload = read_context_layout(root)
+        assert payload["nodes"] == expected_nodes
+        assert payload["pinned"] == expected_pinned
+
+
+def test_context_pins_follow_remote_reorder_when_local_untouched(tmp_path: Path) -> None:
+    base, local, remote = (tmp_path / name for name in ("base", "local", "remote"))
+    relative = "projects/project/context-layout.json"
+    for root in (base, local, remote):
+        atomic_json(root / "projects/project/project.json", {"id": "project"})
+    atomic_json(base / relative, {"schema_version": 1, "nodes": {}, "pinned": ["principles.a", "skills.b"]})
+    atomic_json(local / relative, {"schema_version": 1, "nodes": {}, "pinned": ["principles.a", "skills.b"]})
+    atomic_json(remote / relative, {"schema_version": 1, "nodes": {}, "pinned": ["skills.b", "principles.a"]})
+    merge_context_layouts(base, local, remote)
+    assert read_context_layout(local)["pinned"] == ["skills.b", "principles.a"]
+    assert read_context_layout(remote)["pinned"] == ["skills.b", "principles.a"]
+
+
+@pytest.mark.parametrize("local_deleted", [False, True])
+def test_concurrent_context_delete_and_move_prefers_merging_side(
+    tmp_path: Path, local_deleted: bool,
+) -> None:
+    roots = {name: tmp_path / name for name in ("base", "local", "remote")}
+    moved = {**POSITION, "x": 90}
+    for name, root in roots.items():
+        atomic_json(root / "projects/project/project.json", {"id": "project"})
+        nodes = {CONTEXT: POSITION}
+        if name == "local":
+            nodes = {} if local_deleted else {CONTEXT: moved}
+        elif name == "remote":
+            nodes = {CONTEXT: moved} if local_deleted else {}
+        atomic_json(root / "projects/project/context-layout.json", {
+            "schema_version": 1,
+            "nodes": nodes,
+        })
+    merge_context_layouts(roots["base"], roots["local"], roots["remote"])
+    expected = {} if local_deleted else {CONTEXT: moved}
+    assert read_context_layout(roots["local"])["nodes"] == expected
+    assert read_context_layout(roots["remote"])["nodes"] == expected
 
 
 @pytest.mark.parametrize("deleted_side", ["local", "remote", "both"])
 @pytest.mark.parametrize("whole_file", [False, True])
-def test_context_deletion_requires_agreement(tmp_path: Path, deleted_side: str, whole_file: bool) -> None:
+def test_context_deletion_from_either_side_is_merged(
+    tmp_path: Path, deleted_side: str, whole_file: bool,
+) -> None:
     roots = {name: tmp_path / name for name in ("base", "local", "remote")}
     for name, root in roots.items():
         atomic_json(root / "projects/project/project.json", {"id": "project"})
@@ -95,11 +165,18 @@ def test_context_deletion_requires_agreement(tmp_path: Path, deleted_side: str, 
             atomic_json(root / "projects/project/context-layout.json", {
                 "schema_version": 1, "nodes": {} if deleted else {CONTEXT: POSITION},
             })
-    if deleted_side == "both":
-        check_context_layout_conflicts(roots["base"], roots["local"], roots["remote"])
-    else:
-        with pytest.raises(MigrationError, match="上下文位置冲突"):
-            check_context_layout_conflicts(roots["base"], roots["local"], roots["remote"])
+    merge_context_layouts(roots["base"], roots["local"], roots["remote"])
+    assert read_context_layout(roots["local"])["nodes"] == {}
+    assert read_context_layout(roots["remote"])["nodes"] == {}
+
+
+@pytest.mark.parametrize("deleted_side", ["local", "remote"])
+def test_deleted_project_does_not_block_context_merge(tmp_path: Path, deleted_side: str) -> None:
+    for name in ("base", "local", "remote"):
+        if name != deleted_side:
+            atomic_json(tmp_path / name / "projects/project/project.json", {"id": "project"})
+            atomic_json(tmp_path / name / "projects/project/context-layout.json", {"schema_version": 1, "nodes": {CONTEXT: POSITION}})
+    merge_context_layouts(tmp_path / "base", tmp_path / "local", tmp_path / "remote")
 
 
 def test_context_pins_round_trip_without_clobbering_positions(tmp_path: Path) -> None:

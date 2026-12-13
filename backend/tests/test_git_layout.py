@@ -6,32 +6,48 @@ from pathlib import Path
 import pytest
 
 from miniclaw2.domain import GitLayout
-from miniclaw2.git_layout import check_git_layout_conflicts, discard_transient_git_positions, merge_git_layouts
-from miniclaw2.migrations.errors import MigrationError
+from miniclaw2.git_layout import discard_transient_git_positions, merge_git_layouts
 from miniclaw2.migrations.transaction import atomic_json, file_digest
 from miniclaw2.restore_git_layout import apply_recovery, recovery_plan
 
 
 COMMIT = "commit:" + "a" * 40
 OTHER = "commit:" + "b" * 40
+THIRD = "commit:" + "c" * 40
 POSITION = {"x": 10.0, "y": 20.0, "space": "canvas"}
 
 
-def test_coordinate_is_atomic_in_three_way_sync(tmp_path: Path) -> None:
+def test_concurrent_git_coordinate_prefers_merging_side_atomically(tmp_path: Path) -> None:
     base, local, remote = (tmp_path / name for name in ("base", "local", "remote"))
     relative = "projects/project/git-layout.json"
     for root, position in ((base, POSITION), (local, {**POSITION, "x": 80}), (remote, {**POSITION, "y": 90})):
         atomic_json(root / "projects/project/project.json", {"id": "project"})
         atomic_json(root / relative, {"schema_version": 1, "nodes": {COMMIT: position}})
-    with pytest.raises(MigrationError, match="位置冲突"):
-        check_git_layout_conflicts(base, local, remote)
-    atomic_json(remote / relative, {"schema_version": 1, "nodes": {COMMIT: POSITION, OTHER: POSITION}})
-    check_git_layout_conflicts(base, local, remote)
-    atomic_json(remote / relative, {"schema_version": 1, "nodes": {}})
-    with pytest.raises(MigrationError, match="位置冲突"):
-        check_git_layout_conflicts(base, local, remote)
-    atomic_json(remote / relative, json.loads((local / relative).read_text()))
-    check_git_layout_conflicts(base, local, remote)
+    merge_git_layouts(base, local, remote)
+    expected = {COMMIT: {**POSITION, "x": 80}}
+    assert read_nodes(local) == expected
+    assert read_nodes(remote) == expected
+
+
+def test_concurrent_git_layout_creation_combines_disjoint_and_prefers_local(tmp_path: Path) -> None:
+    base, local, remote = (tmp_path / name for name in ("base", "local", "remote"))
+    relative = "projects/project/git-layout.json"
+    for root in (base, local, remote):
+        atomic_json(root / "projects/project/project.json", {"id": "project"})
+    local_pos = {"x": 16.0, "y": 1696.0, "space": "canvas"}
+    remote_pos = {"x": 56.0, "y": 1672.0, "space": "canvas"}
+    other_pos = {"x": 40.0, "y": 192.0, "space": "canvas"}
+    third_pos = {"x": 56.0, "y": 1392.0, "space": "canvas"}
+    atomic_json(local / relative, {"schema_version": 1, "nodes": {COMMIT: local_pos}})
+    atomic_json(remote / relative, {"schema_version": 1, "nodes": {
+        COMMIT: remote_pos,
+        OTHER: other_pos,
+        THIRD: third_pos,
+    }})
+    merge_git_layouts(base, local, remote)
+    expected = {COMMIT: local_pos, OTHER: other_pos, THIRD: third_pos}
+    assert read_nodes(local) == expected
+    assert read_nodes(remote) == expected
 
 
 def test_transient_ghost_is_removed_and_never_conflicts(tmp_path: Path) -> None:
@@ -48,7 +64,6 @@ def test_transient_ghost_is_removed_and_never_conflicts(tmp_path: Path) -> None:
             "nodes": positions[name],
         })
 
-    check_git_layout_conflicts(roots["base"], roots["local"], roots["remote"])
     for root in roots.values():
         discard_transient_git_positions(root)
     merge_git_layouts(roots["base"], roots["local"], roots["remote"])
@@ -62,9 +77,36 @@ def read_nodes(root: Path) -> dict[str, object]:
     return json.loads((root / "projects/project/git-layout.json").read_text())["nodes"]
 
 
+@pytest.mark.parametrize("local_deleted", [False, True])
+def test_concurrent_git_delete_and_move_prefers_merging_side(
+    tmp_path: Path, local_deleted: bool,
+) -> None:
+    roots = {name: tmp_path / name for name in ("base", "local", "remote")}
+    moved = {**POSITION, "x": 80}
+    for name, root in roots.items():
+        atomic_json(root / "projects/project/project.json", {"id": "project"})
+        nodes = {COMMIT: POSITION}
+        if name == "local":
+            nodes = {} if local_deleted else {COMMIT: moved}
+        elif name == "remote":
+            nodes = {COMMIT: moved} if local_deleted else {}
+        atomic_json(root / "projects/project/git-layout.json", {
+            "schema_version": 1,
+            "nodes": nodes,
+        })
+
+    merge_git_layouts(roots["base"], roots["local"], roots["remote"])
+
+    expected = {} if local_deleted else {COMMIT: moved}
+    assert read_nodes(roots["local"]) == expected
+    assert read_nodes(roots["remote"]) == expected
+
+
 @pytest.mark.parametrize("deleted_side", ["local", "remote", "both"])
 @pytest.mark.parametrize("whole_file", [False, True])
-def test_layout_deletion_requires_agreement(tmp_path: Path, deleted_side: str, whole_file: bool) -> None:
+def test_git_layout_deletion_from_either_side_is_merged(
+    tmp_path: Path, deleted_side: str, whole_file: bool,
+) -> None:
     roots = {name: tmp_path / name for name in ("base", "local", "remote")}
     for name, root in roots.items():
         atomic_json(root / "projects/project/project.json", {"id": "project"})
@@ -73,12 +115,9 @@ def test_layout_deletion_requires_agreement(tmp_path: Path, deleted_side: str, w
             atomic_json(root / "projects/project/git-layout.json", {
                 "schema_version": 1, "nodes": {} if deleted else {COMMIT: POSITION},
             })
-    if deleted_side == "both":
-        check_git_layout_conflicts(roots["base"], roots["local"], roots["remote"])
-    else:
-        with pytest.raises(MigrationError, match=COMMIT) as error:
-            check_git_layout_conflicts(roots["base"], roots["local"], roots["remote"])
-        assert error.value.state == "schema_conflict"
+    merge_git_layouts(roots["base"], roots["local"], roots["remote"])
+    assert read_nodes(roots["local"]) == {}
+    assert read_nodes(roots["remote"]) == {}
 
 
 @pytest.mark.parametrize("deleted_side", ["local", "remote"])
@@ -87,7 +126,7 @@ def test_project_deletion_is_not_a_layout_conflict(tmp_path: Path, deleted_side:
         if name != deleted_side:
             atomic_json(tmp_path / name / "projects/project/project.json", {"id": "project"})
             atomic_json(tmp_path / name / "projects/project/git-layout.json", {"schema_version": 1, "nodes": {COMMIT: POSITION}})
-    check_git_layout_conflicts(tmp_path / "base", tmp_path / "local", tmp_path / "remote")
+    merge_git_layouts(tmp_path / "base", tmp_path / "local", tmp_path / "remote")
 
 
 def backup_fixture(root: Path) -> None:

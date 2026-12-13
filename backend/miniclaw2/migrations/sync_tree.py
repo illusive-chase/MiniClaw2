@@ -195,14 +195,13 @@ def merge_remote(root: Path, remote_ref: str, *, on_progress: Callable[[str], No
             report_progress("normalizing_base")
             extract(root, ancestor_commit, base)
             normalize(base, accepted)
-            from ..git_layout import check_context_layout_conflicts, check_git_layout_conflicts, merge_git_layouts, merge_lane_layouts
+            from ..git_layout import merge_context_layouts, merge_git_layouts, merge_lane_layouts
             from ..home_layout import merge_home_layout
 
             report_progress("merging")
-            check_git_layout_conflicts(base, local, remote)
-            check_context_layout_conflicts(base, local, remote)
             merge_git_layouts(base, local, remote)
             merge_lane_layouts(base, local, remote)
+            merge_context_layouts(base, local, remote)
             merge_home_layout(base, local, remote)
             merge_store_gitignore(base, local, remote)
             remote_tree = tree(root, remote, directory / "remote.index")

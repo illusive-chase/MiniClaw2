@@ -521,13 +521,15 @@ class GitMetadataSyncTests(unittest.TestCase):
         self.assertEqual(self.store_a.list_tags(), [tag_a])
         self.assertEqual(self.store_a.sync.status()["status"], "changed")
 
-    def test_shared_git_positions_sync_and_atomic_conflict(self) -> None:
+    def test_shared_git_positions_converge_with_merging_side_preferred(self) -> None:
         from miniclaw2.domain import GitPosition
         from miniclaw2.migrations.transaction import atomic_json
 
         pid = self.project_a.id
         node_id = "commit:" + "a" * 40
+        other_id = "commit:" + "b" * 40
         position = GitPosition(x=10, y=20, space="canvas")
+        other_position = GitPosition(x=50, y=60, space="canvas")
         self.store_a.update_git_positions(pid, {node_id: position}, [])
         self.store_a.sync.sync_now()
         self.store_b.sync.sync_now()
@@ -535,12 +537,54 @@ class GitMetadataSyncTests(unittest.TestCase):
         atomic_json(self.root_b / "projects" / pid / "hosts" / self.store_b.machine.id / "local.json", {"root_path": "/machine-b/project"})
         self.store_a.update_git_positions(pid, {node_id: position.model_copy(update={"x": 100})}, [])
         self.store_a.sync.commit_now("本机修改 Git 横坐标")
-        self.store_b.update_git_positions(pid, {node_id: position.model_copy(update={"y": 200})}, [])
+        self.store_b.update_git_positions(pid, {
+            node_id: position.model_copy(update={"y": 200}),
+            other_id: other_position,
+        }, [])
         self.store_b.sync.sync_now()
-        with self.assertRaisesRegex(SyncError, "Git 节点位置冲突"):
-            self.store_a.sync.sync_now()
+        self.store_a.sync.sync_now()
         self.assertEqual(self.store_a.read_git_positions(pid)[node_id].x, 100)
         self.assertEqual(self.store_a.read_git_positions(pid)[node_id].y, 20)
+        self.assertEqual(self.store_a.read_git_positions(pid)[other_id], other_position)
+        self.store_b.sync.sync_now()
+        self.assertEqual(
+            self.store_b.read_git_positions(pid),
+            self.store_a.read_git_positions(pid),
+        )
+
+    def test_shared_context_layout_and_pins_converge_with_merging_side_preferred(self) -> None:
+        from miniclaw2.domain import NodePosition
+        from miniclaw2.migrations.transaction import atomic_json
+
+        pid = self.project_a.id
+        ctx_id = "ctx:project-root::context::CONTEXT.md"
+        other_ctx_id = "ctx:contextspace::planspace::planspaces/lane/CONTEXT.md"
+        position = NodePosition(x=400, y=800, space="canvas")
+        other_position = NodePosition(x=700, y=900, space="planspace:lane")
+        self.store_a.update_context_positions(pid, {ctx_id: position}, [])
+        self.store_a.update_context_pins(pid, ["principles.shared"], [])
+        self.store_a.sync.sync_now()
+        self.store_b.sync.sync_now()
+        atomic_json(self.root_b / "projects" / pid / "hosts" / self.store_b.machine.id / "local.json", {"root_path": "/machine-b/project"})
+        self.store_a.update_context_positions(pid, {ctx_id: position.model_copy(update={"x": 120})}, [])
+        self.store_a.update_context_pins(pid, ["principles.local-card"], [])
+        self.store_a.sync.commit_now("本机修改上下文坐标与卡片")
+        self.store_b.update_context_positions(pid, {
+            ctx_id: position.model_copy(update={"y": 240}),
+            other_ctx_id: other_position,
+        }, [])
+        self.store_b.update_context_pins(pid, ["skills.remote-card"], [])
+        self.store_b.sync.sync_now()
+        self.store_a.sync.sync_now()
+        self.assertEqual(self.store_a.read_context_positions(pid)[ctx_id], position.model_copy(update={"x": 120}))
+        self.assertEqual(self.store_a.read_context_positions(pid)[other_ctx_id], other_position)
+        self.assertEqual(
+            self.store_a.read_context_pins(pid),
+            ["principles.shared", "principles.local-card", "skills.remote-card"],
+        )
+        self.store_b.sync.sync_now()
+        self.assertEqual(self.store_b.read_context_positions(pid), self.store_a.read_context_positions(pid))
+        self.assertEqual(self.store_b.read_context_pins(pid), self.store_a.read_context_pins(pid))
 
     def test_legacy_ghost_deletion_does_not_block_diverged_sync(self) -> None:
         from miniclaw2.migrations.transaction import atomic_json
