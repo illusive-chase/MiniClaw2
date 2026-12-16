@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
@@ -90,6 +91,34 @@ function errorText(err: unknown): string {
 
 /** A pending left-drag across the plot: one day, or a span of them. */
 type Selection = { from: string; to: string } | null;
+
+/** The day or span the open panel belongs to, scoped to the row it was
+ * picked on. `projectId === null` is the global strip. */
+type DayMark = { from: string; to: string; projectId: string | null; planspaceId: string | null };
+
+/** Follow the panel's detail layers back to the day or range they came from,
+ * so the highlight stays put while the user reads a step inside the panel. */
+function markOf(subject: PanelSubject): DayMark | null {
+  let current: PanelSubject = subject;
+  while (current) {
+    if (current.kind === "day") {
+      return { from: current.day, to: current.day, projectId: current.projectId, planspaceId: current.planspaceId };
+    }
+    if (current.kind === "range") {
+      return { from: current.from, to: current.to, projectId: current.projectId, planspaceId: current.planspaceId };
+    }
+    if (current.kind === "entry") {
+      current = current.from ?? null;
+      continue;
+    }
+    if (current.kind === "node") {
+      current = current.from;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
 
 type Menu = { x: number; y: number; projectId: string; planspaceId: string | null };
 
@@ -186,6 +215,11 @@ export function TimelineView({ sessions, activeEntries, onOpenCanvas, onError, o
   const rows = snapshot?.rows ?? [];
   const entries = snapshot?.entries ?? [];
   const watch = snapshot?.watch ?? null;
+  const activeMark = useMemo(() => markOf(subject), [subject]);
+  /* Panning moves only the plot: the project column stays put. Each plot
+   * element translates by this variable, set on the shared wrapper. */
+  const panStyle = { "--tl-pan": `${pan ?? 0}px` } as CSSProperties;
+  const panning = pan !== null ? " tl-pan" : "";
 
   const orderedRows = useMemo(() => {
     const order = dragOrder ?? watch?.projects ?? [];
@@ -494,13 +528,22 @@ export function TimelineView({ sessions, activeEntries, onOpenCanvas, onError, o
     label: string,
   ) => {
     const iconHue = hueSwatchClass(hue);
+    /* The panel's day/range stays marked after the drag ends; a live drag
+     * wins while it is still in progress. Global picks mark every track. */
+    const mark = activeMark
+      && (activeMark.projectId === null
+        || (activeMark.projectId === projectId && activeMark.planspaceId === planspaceId))
+      ? activeMark
+      : null;
+    const highlight = selection ?? mark;
     return (
       <div
         key={key}
-        className="tl-track relative select-none"
+        className={"tl-track relative select-none" + panning}
         style={{ height, width: plotWidth, touchAction: "none" }}
         onPointerDown={(event) => beginSelection(event, projectId, planspaceId)}
         onPointerMove={(event) => {
+          if (pan !== null) return;
           const day = dayAt(event.clientX, event.currentTarget);
           hoverRef.current = { projectId, planspaceId, day };
           /* Hovering fires on every pixel; only a change of day (or of the
@@ -543,13 +586,16 @@ export function TimelineView({ sessions, activeEntries, onOpenCanvas, onError, o
           );
         })}
 
-        {/* the drag-selected span */}
-        {selection && (
+        {/* the dragged span, or the day/range the open panel belongs to */}
+        {highlight && (
           <span
-            className="pointer-events-none absolute inset-y-1 z-[1] rounded-[4px] border border-brand/60 bg-brand/15"
+            className={
+              "pointer-events-none absolute inset-y-1 z-[1] rounded-[4px] border bg-brand/15 "
+              + (selection ? "border-brand/60" : "border-brand")
+            }
             style={{
-              left: xOf(selection.from),
-              width: Math.max(xOf(selection.to) - xOf(selection.from) + dayWidth, 4),
+              left: xOf(highlight.from),
+              width: Math.max(xOf(highlight.to) - xOf(highlight.from) + dayWidth, 4),
             }}
           />
         )}
@@ -728,11 +774,11 @@ export function TimelineView({ sessions, activeEntries, onOpenCanvas, onError, o
         }}
       >
         <div ref={bodyRef} className="relative min-w-0 pb-24">
-          <div style={{ transform: pan === null ? undefined : `translateX(${pan}px)` }}>
+          <div style={panStyle}>
             {/* axis */}
             <div className="sticky top-0 z-20 flex border-b border-line bg-surface/95 backdrop-blur" style={{ height: 30 }}>
-              <div className="flex-none border-r border-line" style={{ width: HEAD_WIDTH }} />
-              <div className="relative" style={{ width: plotWidth }}>
+              <div className="relative z-10 flex-none border-r border-line bg-surface" style={{ width: HEAD_WIDTH }} />
+              <div className={"relative" + panning} style={{ width: plotWidth }}>
                 {days.map((day, index) => {
                   const step = dayWidth < 14 ? 7 : dayWidth < 28 ? 2 : 1;
                   const first = day.endsWith("-01");
@@ -756,8 +802,8 @@ export function TimelineView({ sessions, activeEntries, onOpenCanvas, onError, o
             {/* global strip */}
             {globalEntries.length > 0 && (
               <div className="flex border-b border-line/60" style={{ height: 28 }}>
-                <div className="flex flex-none items-center border-r border-line px-4 text-[11.5px] text-ink-muted" style={{ width: HEAD_WIDTH }}>全局</div>
-                <div className="relative" style={{ width: plotWidth }}>
+                <div className="relative z-10 flex flex-none items-center border-r border-line bg-surface px-4 text-[11.5px] text-ink-muted" style={{ width: HEAD_WIDTH }}>全局</div>
+                <div className={"relative" + panning} style={{ width: plotWidth }}>
                   {globalEntries.filter((entry) => entry.date && entry.date >= start && entry.date <= end).map((entry) => (
                     <button
                       key={entry.id}
@@ -816,7 +862,7 @@ export function TimelineView({ sessions, activeEntries, onOpenCanvas, onError, o
                     <div
                       data-row-head
                       className={
-                        "flex flex-none items-center gap-2 border-r border-line pl-2 pr-2 select-none "
+                        "relative z-10 flex flex-none items-center gap-2 border-r border-line bg-surface pl-2 pr-2 select-none "
                         + (sortEnabledFor === row.project_id ? "cursor-grab active:cursor-grabbing" : "")
                       }
                       style={{ width: HEAD_WIDTH }}
@@ -880,7 +926,7 @@ export function TimelineView({ sessions, activeEntries, onOpenCanvas, onError, o
                       >
                         <div
                           data-row-head
-                          className="flex flex-none items-center gap-1.5 border-r border-line pl-9 pr-2 select-none"
+                          className="relative z-10 flex flex-none items-center gap-1.5 border-r border-line bg-surface pl-9 pr-2 select-none"
                           style={{ width: HEAD_WIDTH }}
                           onContextMenu={(event) => openMenu(event, row.project_id, lane.planspace_id)}
                         >
@@ -899,13 +945,13 @@ export function TimelineView({ sessions, activeEntries, onOpenCanvas, onError, o
                     return (
                       <span key={entry.id}>
                         <span
-                          className="pointer-events-none absolute top-0 z-[1] border-l-[1.5px] border-dashed border-ink/50"
+                          className={"pointer-events-none absolute top-0 z-[1] border-l-[1.5px] border-dashed border-ink/50" + panning}
                           style={{ left, height: blockHeight }}
                         />
                         <button
                           type="button"
                           onClick={() => setSubject({ kind: "entry", entryId: entry.id })}
-                          className="absolute top-0 z-[3] max-w-[140px] truncate rounded-r-md bg-ink-strong px-1.5 py-[1px] text-[10px] font-medium text-surface"
+                          className={"absolute top-0 z-[3] max-w-[140px] truncate rounded-r-md bg-ink-strong px-1.5 py-[1px] text-[10px] font-medium text-surface" + panning}
                           style={{ left }}
                           title={`里程碑 · ${entry.title}`}
                         >
@@ -918,12 +964,16 @@ export function TimelineView({ sessions, activeEntries, onOpenCanvas, onError, o
               );
             })}
 
-            {/* today line */}
+            {/* today line (clipped to the plot so panning never crosses the heads) */}
             {todayVisible && (
-              <span
-                className="pointer-events-none absolute bottom-0 top-[30px] z-[1] w-px bg-brand/70"
-                style={{ left: HEAD_WIDTH + todayX }}
-              />
+              <div
+                className="pointer-events-none absolute bottom-0 top-[30px] z-[1] overflow-hidden"
+                style={{ left: HEAD_WIDTH, width: plotWidth }}
+              >
+                <div className={"absolute inset-0" + panning}>
+                  <span className="absolute bottom-0 top-0 w-px bg-brand/70" style={{ left: todayX }} />
+                </div>
+              </div>
             )}
           </div>
 

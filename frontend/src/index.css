@@ -1108,6 +1108,11 @@ body.home-dragging * {
 .tl-track {
   transition: width var(--tl-dur, 220ms) var(--ease-out);
 }
+/* Right-drag panning shifts only the plot; `--tl-pan` is set on the shared
+ * wrapper, and columns apply it to themselves so row heads stay fixed. */
+.tl-pan {
+  transform: translateX(var(--tl-pan, 0px));
+}
 .tl-row {
   transition: transform var(--dur-base) var(--ease-out);
 }

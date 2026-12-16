@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   CalendarClock,
@@ -573,6 +573,14 @@ function Composer({
   const [start, setStart] = useState(day);
   const [end, setEnd] = useState(to ?? day);
   const [owner, setOwner] = useState(projectId ?? "");
+  const titleRef = useRef<HTMLInputElement | null>(null);
+
+  /* Focus the title without letting the browser scroll the still-offscreen
+   * sidebar (or its clipping ancestors) into view: a plain `autoFocus` makes
+   * the whole timeline jump sideways and back while the panel slides in. */
+  useEffect(() => {
+    titleRef.current?.focus({ preventScroll: true });
+  }, []);
 
   const submit = () => {
     const trimmed = title.trim();
@@ -651,7 +659,7 @@ function Composer({
         </select>
       )}
       <input
-        autoFocus
+        ref={titleRef}
         className={INPUT + " mb-2"}
         value={title}
         maxLength={200}

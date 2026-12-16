@@ -4238,6 +4238,30 @@ class ProjectRegistry:
         task.cancel()
         return True
 
+    def list_pending_gates(self, pid: str) -> list[dict[str, Any]] | None:
+        """Every live gate currently blocking a node in this project.
+
+        Read-only view for the meeting port: each entry carries the gate id,
+        owning node, subtype, tool name and a short human summary. ``None``
+        means the project runtime is unavailable.
+        """
+        rt = self._runtimes.get(pid)
+        if rt is None:
+            return None
+        gates: list[dict[str, Any]] = []
+        for node_id, runner in list(rt.runners.items()):
+            summary = runner.current_gate_summary()
+            if summary is None:
+                continue
+            gates.append({
+                "gate_id": summary["id"],
+                "node_id": node_id,
+                "subtype": summary["subtype"],
+                "tool_name": summary["tool_name"],
+                "summary": summary["summary"],
+            })
+        return gates
+
     def resolve_gate(
         self,
         pid: str,

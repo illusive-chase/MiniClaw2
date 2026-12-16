@@ -80,6 +80,7 @@ from .events import (
     UserMessage,
 )
 from .feishu_bridge import FeishuBridge, FeishuBridgeError
+from .meeting.routes import install_meeting_routes
 from .remote_answers import RemoteAnswers, RemoteAnswersError
 from .wecom_bridge import WecomBridge, WecomBridgeError
 from .file_manager import (
@@ -984,6 +985,11 @@ def create_app(
                 logger.exception("failed to stop code analysis processes")
 
     app = FastAPI(title="MiniClaw2", lifespan=lifespan)
+    install_meeting_routes(
+        app,
+        registry=registry,
+        require_execution_project=require_execution_project,
+    )
     app.state.storage_error = None
     app.state.storage_syncing = False
     app.state.storage_requests = 0
@@ -3630,9 +3636,25 @@ def create_app(
 
     @app.websocket("/ws/{sid}")
     async def ws(websocket: WebSocket, sid: str) -> None:
-        if passcode_guard is not None and not passcode_guard.has_session(
+        meeting_token_view = False
+        authorized = passcode_guard is None or passcode_guard.has_session(
             websocket.cookies.get(SESSION_COOKIE)
-        ):
+        )
+        if not authorized:
+            raw_token = websocket.query_params.get("meeting_token")
+            if raw_token:
+                from .meeting.local_config import load_meeting_local
+                from .meeting.token import TokenError, verify_token
+
+                secret = load_meeting_local(registry.store.root).join_secret
+                try:
+                    verify_token(secret, raw_token, project_id=sid)
+                except TokenError:
+                    pass
+                else:
+                    authorized = True
+                    meeting_token_view = True
+        if not authorized:
             await websocket.close(code=4401, reason="需要登录")
             return
         if app.state.storage_error is not None or app.state.storage_syncing:
@@ -3700,6 +3722,12 @@ def create_app(
         try:
             async def handle_message(raw: dict[str, Any]) -> None:
                 msg_type = raw.get("type")
+                if meeting_token_view and msg_type != "replay_request":
+                    await _send(send_now, {
+                        "type": "error",
+                        "message": "meeting token is read-only",
+                    })
+                    return
 
                 if (
                     msg_type in {"user_message", "interaction_response", "interrupt"}

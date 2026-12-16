@@ -26,6 +26,16 @@ feishu = [
 wecom = [
     "websockets>=13.0",
 ]
+# Meeting mode (optional). Versions are deliberately unpinned until an
+# isolated install verifies SmallWebRTCTransport + GeminiLiveLLMService; pin
+# and add an assertion test at that point (docs/pipecat-meeting-mode-spec.md).
+meeting = [
+    "pipecat-ai[google,openai,silero,webrtc]",
+    "anthropic",
+    "openai",
+    "google-genai",
+    "pillow",
+]
 test = [
     "httpx2>=2.0",
     "pytest>=8.0",
@@ -43,6 +53,11 @@ packages = [
     "miniclaw2.templates",
     "miniclaw2.migrations",
     "miniclaw2.migrations.steps",
+    "miniclaw2.meeting",
+    "miniclaw2.meeting.adapters",
+    "miniclaw2.meeting.brain",
+    "miniclaw2.meeting.pipeline",
+    "miniclaw2.meeting.server",
 ]
 
 [tool.setuptools.package-data]
