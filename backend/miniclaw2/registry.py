@@ -26,6 +26,7 @@ from .artifacts import workspace_artifacts_dir
 from .node_projection import node_event_projection
 from .contextspace import (
     contextspace_root,
+    planspace_display_title,
     create_planspace,
     delete_planspace,
     delete_project_contextspace,
@@ -99,6 +100,19 @@ from .remote_projection import (
 from .remote_transport import RemoteTransportError, RemoteTransportPool
 from .runner import NodeRunner
 from .home_layout import HomeLayout
+from .timeline import (
+    DEFAULT_WATCH_COUNT,
+    ScheduleConflictError,
+    SCHEDULE_PROPOSER_PREFIX,
+    RowActivity,
+    ScheduleEntry,
+    TimelineNodeIndex,
+    TimelineWatch,
+    accumulate,
+    day_range,
+    dispatch_state,
+    new_entry_id,
+)
 from .project_icons import ProjectIcon, default_project_icon, require_known_icon
 from .store import Store
 from .virtual_graph import has_cycle
@@ -374,6 +388,7 @@ class ProjectRegistry:
     ) -> None:
         self._store = store
         self._runtimes: dict[str, ProjectRuntime] = {}
+        self._timeline_index = TimelineNodeIndex()
         self._workspace_observers: dict[
             str, Callable[[dict[str, Any]], Awaitable[None]]
         ] = {}
@@ -1308,6 +1323,261 @@ class ProjectRegistry:
             key=lambda project: (project.created_at, project.id),
         )
         return [project.id for project in projects]
+
+    # ---- timeline ----
+
+    def _timeline_seed(self) -> list[str]:
+        """Most recently active unarchived projects, for a first visit."""
+        projects = [rt.project for rt in self._runtimes.values() if rt.project.archived_at is None]
+
+        def activity(project: Project) -> float:
+            return self.store.project_last_activity_at(project.id) or project.created_at
+
+        projects.sort(key=lambda project: (-activity(project), project.id))
+        return [project.id for project in projects[:DEFAULT_WATCH_COUNT]]
+
+    def timeline_watch(self) -> TimelineWatch:
+        return self.store.reconcile_timeline(
+            self._active_project_ids(), seed=self._timeline_seed()
+        )
+
+    def replace_timeline_watch(
+        self, watch: TimelineWatch, *, base_revision: str
+    ) -> TimelineWatch:
+        return self.store.replace_timeline(
+            watch,
+            base_revision=base_revision,
+            active_ids=self._active_project_ids(),
+            seed=self._timeline_seed(),
+        )
+
+    def timeline_snapshot(
+        self,
+        *,
+        start: str,
+        end: str,
+        tz_offset_minutes: int,
+    ) -> dict[str, Any]:
+        """Watch list, derived per-day activity, and the schedule entries.
+
+        Activity covers watched projects only; entries are returned in full
+        (they are few, and an entry on an unwatched project still matters to
+        the deadline view). Every dispatched todo gets a derived execution
+        state from the nodes it points at.
+        """
+        first, last = day_range(start, end)
+        watch = self.timeline_watch()
+        root = self.store.root
+        context_root = contextspace_root(root)
+        self._timeline_index.retain_projects({rt.project.id for rt in self._runtimes.values()})
+        node_states: dict[tuple[str, str], str] = {}
+        rows: list[dict[str, Any]] = []
+        for project_id in watch.projects:
+            rt = self._runtimes.get(project_id)
+            if rt is None:
+                continue
+            project = rt.project
+            payloads = self._timeline_index.payloads(root, project_id)
+            lane_ids: list[str] = []
+            try:
+                lane_ids = list_project_planspace_ids(project, context_root)
+            except Exception:  # noqa: BLE001
+                logger.debug("timeline: lanes unresolved for %s", project_id, exc_info=True)
+            archived_lanes = {
+                lane_id
+                for lane_id in lane_ids
+                if read_planspace_archived(project, lane_id, store_root=root)
+            }
+            activity: dict[str, RowActivity] = {}
+            for payload in payloads:
+                node_states[(project_id, str(payload.get("id")))] = str(payload.get("state"))
+                lane = payload.get("planspace_id")
+                if isinstance(lane, str) and lane in archived_lanes:
+                    continue
+                accumulate(
+                    activity,
+                    payload,
+                    lane_key=lane if isinstance(lane, str) and lane else None,
+                    start=first,
+                    end=last,
+                    tz_offset_minutes=tz_offset_minutes,
+                )
+            lanes: list[dict[str, Any]] = []
+            for lane_id in lane_ids:
+                if lane_id in archived_lanes:
+                    continue
+                try:
+                    title = planspace_display_title(context_root, lane_id)
+                except Exception:  # noqa: BLE001
+                    title = None
+                lanes.append({
+                    "planspace_id": lane_id,
+                    "title": title or lane_id.rsplit(".", 1)[-1],
+                    **_row_payload(activity.get(lane_id)),
+                })
+            rows.append({
+                "project_id": project_id,
+                "name": project.name or "",
+                "icon": project.icon.model_dump(),
+                "bound_here": self.is_native_project(project),
+                **_row_payload(activity.get("")),
+                "lanes": lanes,
+            })
+
+        entries: list[dict[str, Any]] = []
+        for entry in self.store.list_schedule():
+            if entry.project_id is not None and entry.project_id not in self._runtimes:
+                continue
+            payload = entry.model_dump()
+            if entry.dispatched_node_ids and entry.project_id:
+                if entry.project_id not in {row["project_id"] for row in rows}:
+                    for raw in self._timeline_index.payloads(root, entry.project_id):
+                        node_states[(entry.project_id, str(raw.get("id")))] = str(raw.get("state"))
+                states = [
+                    node_states.get((entry.project_id, node_id), "missing")
+                    for node_id in entry.dispatched_node_ids
+                ]
+                payload["dispatch_state"] = dispatch_state(states)
+                payload["dispatch_node_states"] = dict(zip(entry.dispatched_node_ids, states))
+            else:
+                payload["dispatch_state"] = None
+                payload["dispatch_node_states"] = {}
+            entries.append(payload)
+
+        return {
+            "watch": {
+                "version": watch.version,
+                "revision": watch.revision(),
+                "projects": watch.projects,
+                "auto_ordered": watch.auto_ordered,
+            },
+            "range": {"start": first, "end": last},
+            "rows": rows,
+            "entries": entries,
+            "generated_at": time.time(),
+        }
+
+    def _check_entry_scope(self, entry: ScheduleEntry) -> None:
+        if entry.project_id is None:
+            return
+        rt = self._runtimes.get(entry.project_id)
+        if rt is None:
+            raise ValueError("project not found")
+        if entry.planspace_id is not None:
+            lanes = list_project_planspace_ids(rt.project, contextspace_root(self.store.root))
+            if entry.planspace_id not in lanes:
+                raise ValueError("direction does not belong to this project")
+
+    def create_schedule_entry(self, fields: dict[str, Any]) -> ScheduleEntry:
+        moment = time.time()
+        entry = ScheduleEntry.model_validate({
+            **fields,
+            "id": new_entry_id(),
+            "dispatched_node_ids": [],
+            "created_at": moment,
+            "updated_at": moment,
+            "origin_machine_id": self.store.machine.id,
+        })
+        self._check_entry_scope(entry)
+        return self.store.write_schedule_entry(
+            entry, message=f'add {entry.type} "{entry.title}"'
+        )
+
+    def update_schedule_entry(
+        self,
+        entry_id: str,
+        fields: dict[str, Any],
+        *,
+        base_updated_at: float,
+    ) -> ScheduleEntry | None:
+        current = self.store.load_schedule_entry(entry_id)
+        if current is None:
+            return None
+        protected = {"id", "created_at", "updated_at", "origin_machine_id", "dispatched_node_ids"}
+        changes = {key: value for key, value in fields.items() if key not in protected}
+        if current.dispatched_node_ids and (
+            changes.get("project_id", current.project_id) != current.project_id
+            or changes.get("type", current.type) != current.type
+        ):
+            raise ValueError("a dispatched todo cannot move to another project or change type")
+        updated = ScheduleEntry.model_validate({
+            **current.model_dump(),
+            **changes,
+            "updated_at": max(time.time(), current.updated_at + 0.001),
+        })
+        self._check_entry_scope(updated)
+        return self.store.write_schedule_entry(
+            updated,
+            base_updated_at=base_updated_at,
+            message=f'update {updated.type} "{updated.title}"',
+        )
+
+    def delete_schedule_entry(self, entry_id: str) -> bool:
+        return self.store.delete_schedule_entry(entry_id)
+
+    def dispatch_schedule_entry(
+        self,
+        entry_id: str,
+        *,
+        planspace_id: str | None,
+        new_direction_title: str | None = None,
+        base_updated_at: float,
+    ) -> tuple[ScheduleEntry, Node]:
+        """Turn a todo into a pending step in one of its project's directions.
+
+        The virtual's draft is a copy of the todo, not a live link: editing
+        either afterwards does not touch the other. Whether the step runs is
+        still the direction's own manual/auto mode.
+        """
+        entry = self.store.load_schedule_entry(entry_id)
+        if entry is None:
+            raise KeyError(entry_id)
+        if entry.updated_at != base_updated_at:
+            raise ScheduleConflictError("schedule entry changed since it was read")
+        if entry.type != "todo" or entry.project_id is None:
+            raise ValueError("only a project todo can be dispatched")
+        if entry.todo_state != "open":
+            raise ValueError("only an open todo can be dispatched")
+        pid = entry.project_id
+        rt = self._runtimes.get(pid)
+        if rt is None:
+            raise ValueError("project not found")
+        self.require_unarchived(pid)
+        draft = entry.title if not entry.body.strip() else f"{entry.title}\n\n{entry.body.strip()}"
+        if planspace_id is None:
+            title = (new_direction_title or entry.title).strip()
+            plug_id = create_planspace(
+                rt.project,
+                title=title,
+                mode=PlanspaceMode.MANUAL,
+                store_root=self.store.root,
+                seed_text=draft,
+            )
+            self.store.update_project(rt.project)
+            planspace_id = plug_id
+        else:
+            self.require_unarchived_lane(rt.project, planspace_id)
+        node = self.create_virtual(
+            pid,
+            prompt_draft=draft,
+            category=Category.REGULAR,
+            motivation=f"来自时间线 todo：{entry.title}",
+            planspace_id=planspace_id,
+            _proposed_by=f"{SCHEDULE_PROPOSER_PREFIX}{entry.id}",
+        )
+        if node is None:
+            raise ValueError("project runtime is unavailable")
+        updated = entry.model_copy(update={
+            "dispatched_node_ids": [*entry.dispatched_node_ids, node.id],
+            "planspace_id": entry.planspace_id or planspace_id,
+            "updated_at": max(time.time(), entry.updated_at + 0.001),
+        })
+        saved = self.store.write_schedule_entry(
+            ScheduleEntry.model_validate(updated.model_dump()),
+            base_updated_at=base_updated_at,
+            message=f'dispatch todo "{entry.title}"',
+        )
+        return saved, node
 
     def home_layout(self) -> HomeLayout:
         return self.store.reconcile_home(self._active_project_ids())
@@ -4002,3 +4272,24 @@ class ProjectRegistry:
             ):
                 return True
         return False
+
+
+def _row_payload(activity: RowActivity | None) -> dict[str, Any]:
+    if activity is None:
+        return {"days": {}, "waiting": [], "running": 0, "last_activity_at": None}
+    return {
+        "days": {
+            day: {
+                "done": cell.done,
+                "errors": cell.errors,
+                "artifacts": cell.artifacts,
+                "samples": cell.samples,
+                "artifact_names": cell.artifact_names,
+                "error_node_ids": cell.error_node_ids,
+            }
+            for day, cell in activity.days.items()
+        },
+        "waiting": activity.waiting,
+        "running": activity.running,
+        "last_activity_at": activity.last_activity_at,
+    }

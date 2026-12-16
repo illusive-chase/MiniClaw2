@@ -308,8 +308,23 @@ function AgentNodeImpl({ data, selected }: NodeProps<AgentNodeData>) {
           <StateChip state={node.state} />
           <CategoryChip node={node} />
         </div>
-        <span className="font-mono text-[10px] text-ink-subtle" title={node.id}>
-          {node.id.slice(0, 6)}
+        <span className="flex flex-none items-center gap-1">
+          {node.proposed_by?.startsWith("schedule:") && (
+            <span
+              className="inline-flex h-4 items-center gap-0.5 rounded border border-line bg-surface/70 px-1 text-[9px] text-ink-muted"
+              title={`来自时间线待办（${node.proposed_by.slice("schedule:".length)}）`}
+              aria-label="来自时间线待办"
+            >
+              <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
+                <rect x="3" y="5" width="18" height="16" rx="2" />
+                <path d="M3 10h18M8 3v4M16 3v4" />
+              </svg>
+              时间线
+            </span>
+          )}
+          <span className="font-mono text-[10px] text-ink-subtle" title={node.id}>
+            {node.id.slice(0, 6)}
+          </span>
         </span>
       </div>
 

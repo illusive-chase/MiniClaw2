@@ -64,8 +64,10 @@ def scope_for(relative: Path, *, external: bool = False) -> Scope | None:
         return "local"
     if len(relative.parts) == 3 and relative.parts[0] == "hosts" and relative.parts[2] == "profile.json":
         return "shared"
+    if len(relative.parts) == 2 and relative.parts[0] == "schedule" and relative.suffix == ".json":
+        return "shared"
     if relative.parts[0] in {"projects", "contextspace"} or relative.name in {
-        "config.json", "tags.json", "home.json", ".gitignore",
+        "config.json", "tags.json", "home.json", "timeline.json", ".gitignore",
     }:
         return "shared"
     return None

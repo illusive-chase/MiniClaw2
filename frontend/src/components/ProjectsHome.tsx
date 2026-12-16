@@ -77,6 +77,9 @@ import { useFlip } from "./home/useFlip";
 import { useLatest } from "../motion";
 import { FILL_MS, useHomeGestures, type GestureTarget } from "./home/useHomeGestures";
 import { useHomeSync } from "./home/useHomeSync";
+import { SegmentedControl } from "./SegmentedControl";
+import { TimelineView } from "./timeline/TimelineView";
+import { getTimeline, readHomeView, todayKey, todoUrgency, writeHomeView, type HomeView } from "../timeline";
 
 type Props = {
   onOpen: (session: SessionInfo) => void;
@@ -97,6 +100,8 @@ type Props = {
   selfHost: HostEntry | null;
   onOpenSyncCenter: () => void;
   onHostChanged: () => void;
+  /** Jump into a project's canvas with one node selected (timeline drill-down). */
+  onOpenNode: (projectId: string, nodeId: string) => void;
 };
 
 type Selection = { kind: "project"; id: string } | { kind: "folder"; id: string };
@@ -138,11 +143,17 @@ function statusParts(badges: SlotBadges, extra: { unbound?: boolean } = {}): str
 
 /* Unbound wins the corner: with no local path, nothing the badges point at
  * can be acted on from this device. */
-function cornerMark(badges: SlotBadges, unbound: boolean, sync?: ProjectSyncEntry): CornerMark {
+function cornerMark(
+  badges: SlotBadges,
+  unbound: boolean,
+  sync?: ProjectSyncEntry,
+  deadline?: "overdue" | "soon",
+): CornerMark {
   if (unbound) return { kind: "unbound" };
   if (badges.waiting > 0) return { kind: "waiting", count: badges.waiting };
   if (badges.errors > 0) return { kind: "error" };
   if (sync?.state === "overdue") return { kind: "unsynced" };
+  if (deadline) return { kind: "deadline", overdue: deadline === "overdue" };
   return null;
 }
 
@@ -167,8 +178,35 @@ export function ProjectsHome({
   selfHost,
   onOpenSyncCenter,
   onHostChanged,
+  onOpenNode,
 }: Props) {
   const [error, setError] = useState<string | null>(null);
+  const [view, setView] = useState<HomeView>(() => readHomeView());
+  useEffect(() => writeHomeView(view), [view]);
+  /* Grid corner dot for timeline deadlines. A one-day timeline read carries
+   * every schedule entry; a failure just leaves the dots off. */
+  const [deadlines, setDeadlines] = useState<Map<string, "overdue" | "soon">>(() => new Map());
+  useEffect(() => {
+    if (view !== "grid") return;
+    let cancelled = false;
+    const day = todayKey();
+    getTimeline(day, day)
+      .then((snapshot) => {
+        if (cancelled) return;
+        const next = new Map<string, "overdue" | "soon">();
+        for (const entry of snapshot.entries) {
+          if (!entry.project_id) continue;
+          const urgency = todoUrgency(entry, day);
+          if (urgency === "overdue") next.set(entry.project_id, "overdue");
+          else if (urgency === "soon" && !next.has(entry.project_id)) next.set(entry.project_id, "soon");
+        }
+        setDeadlines(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [view, sessions]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const projectSync = useMemo(
     () => new Map((syncOverview?.projects ?? []).map((entry) => [entry.id, entry])),
@@ -523,6 +561,7 @@ export function ProjectsHome({
       const typing = event.target instanceof HTMLElement && event.target.matches("input, textarea, select");
       /* A modal above the home screen (settings, new project) owns the keys. */
       if (settingsOpen || document.querySelector(".mc-modal[data-phase='enter']")) return;
+      if (view === "timeline") return;
       if (event.key === "Escape") {
         if (gestures.cancelDrag()) {
           say("已取消拖动");
@@ -552,7 +591,7 @@ export function ProjectsHome({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [archiveOpen, editing, exitEdit, gestures, openFolderId, query, say, settingsOpen]);
+  }, [archiveOpen, editing, exitEdit, gestures, openFolderId, query, say, settingsOpen, view]);
 
   /* A folder that vanished (dissolved, last member pulled out, synced away)
    * closes its overlay and drops out of the sidebar. */
@@ -584,6 +623,8 @@ export function ProjectsHome({
     const unbound = !session.bound_here;
     const sync = session.archived_at ? undefined : projectSync.get(session.id);
     const parts = statusParts(projectBadges, { unbound });
+    const deadline = deadlines.get(session.id);
+    if (deadline) parts.push(deadline === "overdue" ? "有待办已逾期" : "有待办临近截止");
     if (sync && sync.state !== "clean") parts.push(projectDebtText(sync));
     parts.push(
       session.archived_at
@@ -601,7 +642,7 @@ export function ProjectsHome({
         label={displayName(session)}
         title={`${displayName(session)}\n${parts.join(" · ")}${draggable ? "\n拖动排列；拖到另一个项目上建组" : ""}`}
         ariaLabel={`${displayName(session)}，${parts.join(" · ")}`}
-        mark={cornerMark(projectBadges, unbound, sync)}
+        mark={cornerMark(projectBadges, unbound, sync, deadlines.get(session.id))}
         running={projectBadges.running > 0}
         dimmed={unbound || !!session.archived_at}
         draggable={draggable}
@@ -783,6 +824,22 @@ export function ProjectsHome({
           <span className="inline-block h-2 w-2 rounded-full bg-brand" />
           Projects
         </div>
+        <SegmentedControl<HomeView>
+          value={view}
+          onChange={(next) => {
+            if (editing) exitEdit();
+            setView(next);
+          }}
+          options={[
+            { value: "grid", label: "网格", title: "项目网格" },
+            { value: "timeline", label: "时间线", title: "多项目时间线" },
+          ]}
+          className="relative ml-1 inline-flex flex-none rounded-[9px] border border-line bg-surface-sunken p-0.5"
+          optionClassName="relative z-[1] h-7 px-3 text-[12.5px] font-medium transition-colors"
+          activeClassName="text-ink-strong"
+          inactiveClassName="text-ink-muted hover:text-ink"
+          thumbClassName="absolute inset-y-0.5 rounded-[7px] bg-surface-raised shadow-card"
+        />
         {selfHost && (
           <button
             type="button"
@@ -795,7 +852,10 @@ export function ProjectsHome({
           </button>
         )}
         <label
-          className="ml-3 flex h-[34px] min-w-0 flex-[0_1_340px] items-center gap-2 rounded-[10px] border border-line bg-surface-sunken px-2.5 text-ink-muted transition-colors duration-[140ms] focus-within:border-brand"
+          className={
+            (view === "timeline" ? "hidden " : "flex ")
+            + "ml-3 h-[34px] min-w-0 flex-[0_1_340px] items-center gap-2 rounded-[10px] border border-line bg-surface-sunken px-2.5 text-ink-muted transition-colors duration-[140ms] focus-within:border-brand"
+          }
           title="搜索项目（/ 或 ⌘K）"
         >
           <Search size={15} className="flex-none" />
@@ -866,6 +926,36 @@ export function ProjectsHome({
         </div>
       </header>
 
+      {view === "timeline" ? (
+        <div className="relative flex min-h-0 flex-1 overflow-hidden">
+          {noticeRail}
+          {shownError && (
+            <div className="absolute left-1/2 top-3 z-50 w-[min(560px,calc(100%-32px))] -translate-x-1/2">
+              <div className="flex items-start justify-between gap-3 rounded-md border border-state-error/30 bg-state-error-soft px-3 py-2 text-xs text-state-error shadow-card">
+                <span>{shownError}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    home.setError(null);
+                  }}
+                  className="flex-none font-medium"
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+          )}
+          <TimelineView
+            sessions={all}
+            activeEntries={activeEntries}
+            onOpenNode={onOpenNode}
+            onOpenProject={openProject}
+            onError={setError}
+            onToast={say}
+          />
+        </div>
+      ) : (
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {noticeRail}
         <div
@@ -981,6 +1071,7 @@ export function ProjectsHome({
 
         <HomeSidebar open={editing} subject={subject} subjectKey={subjectKey} onClose={exitEdit} />
       </div>
+      )}
 
       {gestures.drag && ghostFace && (
         <div

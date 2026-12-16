@@ -108,6 +108,16 @@ def validate(root: Path, *, external: bool = False) -> None:
                 from ..home_layout import load_home
 
                 load_home(root)
+            elif relative == "timeline.json" and not external:
+                # Membership drift (an archived or deleted project) is healed
+                # on read, like home.json; only the structure is checked.
+                from ..timeline import load_timeline
+
+                load_timeline(root)
+            elif not external and len(parts) == 2 and parts[0] == "schedule":
+                from ..timeline import load_entry_file
+
+                load_entry_file(path)
             elif not external and len(parts) == 3 and parts[0] == "hosts" and path.name == "profile.json":
                 from ..host_profile import validate_profile_file
 

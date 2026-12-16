@@ -95,7 +95,7 @@ export class ApiError extends Error {
   }
 }
 
-async function readErrorDetail(res: Response): Promise<ErrorBody> {
+export async function readErrorDetail(res: Response): Promise<ErrorBody> {
   const contentType = res.headers.get("content-type") ?? "";
   if (contentType.includes("application/json")) {
     try {

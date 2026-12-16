@@ -3332,6 +3332,7 @@ export function App() {
           selfHost={selfHost}
           onOpenSyncCenter={() => setSyncCenterOpen(true)}
           onHostChanged={() => setHostsVersion((value) => value + 1)}
+          onOpenNode={(projectId, nodeId) => jumpToActiveNode({ project_id: projectId, node_id: nodeId })}
           />
         </div>
         {syncOverlays}

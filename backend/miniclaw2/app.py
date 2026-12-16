@@ -145,6 +145,13 @@ from .agy_env import AgyEnvConfig, agy_env_status, load_agy_env, save_agy_env
 from .sync_overview import SyncOverview
 from .tags import Tag
 from .home_layout import HomeConflictError, HomeItem, HomeLayout
+from .timeline import (
+    EntryType,
+    ScheduleConflictError,
+    TimelineConflictError,
+    TimelineWatch,
+    TodoState,
+)
 from .project_icons import ProjectIcon, default_project_icon
 from .templates import (
     SCHEMA_VERSION as TEMPLATE_SCHEMA_VERSION,
@@ -344,6 +351,55 @@ class ReplaceHomeRequest(BaseModel):
 
     items: list[HomeItem]
     base_revision: str
+
+
+class ReplaceTimelineWatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    projects: list[str]
+    auto_ordered: bool
+    base_revision: str
+
+
+class CreateScheduleEntryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: EntryType
+    title: str
+    body: str = ""
+    project_id: str | None = None
+    planspace_id: str | None = None
+    date: str | None = None
+    date_end: str | None = None
+    todo_state: TodoState | None = None
+    linked_node_ids: list[str] = Field(default_factory=list)
+    drafted_by_assistant: bool = False
+
+
+class UpdateScheduleEntryRequest(BaseModel):
+    """Partial update; only fields present in the body change."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    base_updated_at: float
+    type: EntryType | None = None
+    title: str | None = None
+    body: str | None = None
+    project_id: str | None = None
+    planspace_id: str | None = None
+    date: str | None = None
+    date_end: str | None = None
+    todo_state: TodoState | None = None
+    linked_node_ids: list[str] | None = None
+
+
+class DispatchScheduleEntryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_updated_at: float
+    #: ``None`` creates a new direction named ``new_direction_title``.
+    planspace_id: str | None = None
+    new_direction_title: str | None = None
 
 
 class HomeLayoutResponse(BaseModel):
@@ -1876,6 +1932,98 @@ def create_app(
         except (ValueError, ValidationError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return _home_response(saved)
+
+    @app.get("/timeline", response_model=dict[str, Any])
+    def get_timeline(
+        start: str,
+        end: str,
+        tz_offset: int = 0,
+    ) -> dict[str, Any]:
+        """Watched projects' derived activity plus every schedule entry.
+
+        ``tz_offset`` is the viewer's ``Date#getTimezoneOffset()``, so a step
+        that finished at 01:00 local lands on the viewer's calendar day.
+        """
+        try:
+            return registry.timeline_snapshot(
+                start=start, end=end, tz_offset_minutes=tz_offset
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.put("/timeline/watch", response_model=dict[str, Any])
+    def put_timeline_watch(req: ReplaceTimelineWatchRequest) -> dict[str, Any]:
+        try:
+            saved = registry.replace_timeline_watch(
+                TimelineWatch(projects=req.projects, auto_ordered=req.auto_ordered),
+                base_revision=req.base_revision,
+            )
+        except TimelineConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {
+            "version": saved.version,
+            "revision": saved.revision(),
+            "projects": saved.projects,
+            "auto_ordered": saved.auto_ordered,
+        }
+
+    @app.post("/schedule", response_model=dict[str, Any])
+    def create_schedule_entry(req: CreateScheduleEntryRequest) -> dict[str, Any]:
+        try:
+            entry = registry.create_schedule_entry(req.model_dump())
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return entry.model_dump()
+
+    @app.patch("/schedule/{entry_id}", response_model=dict[str, Any])
+    def update_schedule_entry(entry_id: str, req: UpdateScheduleEntryRequest) -> dict[str, Any]:
+        fields = {
+            key: getattr(req, key)
+            for key in req.model_fields_set
+            if key != "base_updated_at"
+        }
+        try:
+            entry = registry.update_schedule_entry(
+                entry_id, fields, base_updated_at=req.base_updated_at
+            )
+        except ScheduleConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if entry is None:
+            raise HTTPException(404, "schedule entry not found")
+        return entry.model_dump()
+
+    @app.delete("/schedule/{entry_id}", status_code=204)
+    def delete_schedule_entry(entry_id: str) -> Response:
+        try:
+            deleted = registry.delete_schedule_entry(entry_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not deleted:
+            raise HTTPException(404, "schedule entry not found")
+        return Response(status_code=204)
+
+    @app.post("/schedule/{entry_id}/dispatch", response_model=dict[str, Any])
+    async def dispatch_schedule_entry(
+        entry_id: str, req: DispatchScheduleEntryRequest
+    ) -> dict[str, Any]:
+        try:
+            entry, node = registry.dispatch_schedule_entry(
+                entry_id,
+                planspace_id=req.planspace_id,
+                new_direction_title=req.new_direction_title,
+                base_updated_at=req.base_updated_at,
+            )
+        except KeyError as exc:
+            raise HTTPException(404, "schedule entry not found") from exc
+        except ScheduleConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"entry": entry.model_dump(), "node": node.model_dump()}
 
     @app.get("/tags", response_model=list[Tag])
     def list_tags() -> list[Tag]:

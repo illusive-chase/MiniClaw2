@@ -197,12 +197,15 @@ def merge_remote(root: Path, remote_ref: str, *, on_progress: Callable[[str], No
             normalize(base, accepted)
             from ..git_layout import merge_context_layouts, merge_git_layouts, merge_lane_layouts
             from ..home_layout import merge_home_layout
+            from ..timeline import merge_schedule, merge_timeline
 
             report_progress("merging")
             merge_git_layouts(base, local, remote)
             merge_lane_layouts(base, local, remote)
             merge_context_layouts(base, local, remote)
             merge_home_layout(base, local, remote)
+            merge_timeline(base, local, remote)
+            merge_schedule(base, local, remote)
             merge_store_gitignore(base, local, remote)
             remote_tree = tree(root, remote, directory / "remote.index")
             base_commit = git(root, "commit-tree", tree(root, base, directory / "base.index"), input_text="迁移规范化共同祖先\n", author=author)

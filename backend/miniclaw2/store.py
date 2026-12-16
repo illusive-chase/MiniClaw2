@@ -93,6 +93,19 @@ from .home_layout import (
     remove_project as remove_home_project,
     save_home,
 )
+from .timeline import (
+    ScheduleConflictError,
+    ScheduleEntry,
+    TimelineConflictError,
+    TimelineWatch,
+    delete_entry_file,
+    list_entries as list_schedule_entries,
+    load_entry as load_schedule_entry,
+    load_timeline,
+    reconcile_timeline,
+    save_entry as save_schedule_entry,
+    save_timeline,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -579,6 +592,81 @@ class Store:
         self.assert_writable()
         self._edit_home(lambda layout: remove_home_project(layout, pid))
 
+    # ---- timeline watch list and schedule entries ----
+
+    def reconcile_timeline(
+        self,
+        active_ids: list[str],
+        *,
+        seed: list[str],
+    ) -> TimelineWatch:
+        """Read ``timeline.json`` with gone projects dropped, persisting any fix.
+
+        ``seed`` fills a list that does not exist yet (first visit). A
+        read-only store answers with the converged list without writing it.
+        """
+        watch, changed = reconcile_timeline(load_timeline(self.root), active_ids, seed=seed)
+        if changed and self.read_only_reason is None:
+            save_timeline(self.root, watch)
+            self.sync.schedule_commit("reconcile timeline watch list")
+        return watch
+
+    def replace_timeline(
+        self,
+        watch: TimelineWatch,
+        *,
+        base_revision: str,
+        active_ids: list[str],
+        seed: list[str],
+    ) -> TimelineWatch:
+        self.assert_writable()
+        current = self.reconcile_timeline(active_ids, seed=seed)
+        if current.revision() != base_revision:
+            raise TimelineConflictError("timeline watch list changed since it was read")
+        unknown = [project_id for project_id in watch.projects if project_id not in set(active_ids)]
+        if unknown:
+            raise ValueError(f"timeline lists archived or unknown projects: {', '.join(unknown)}")
+        save_timeline(self.root, watch)
+        self.sync.schedule_commit("update timeline watch list")
+        return watch
+
+    def list_schedule(self) -> list[ScheduleEntry]:
+        return list_schedule_entries(self.root)
+
+    def load_schedule_entry(self, entry_id: str) -> ScheduleEntry | None:
+        return load_schedule_entry(self.root, entry_id)
+
+    def write_schedule_entry(
+        self,
+        entry: ScheduleEntry,
+        *,
+        base_updated_at: float | None = None,
+        message: str,
+    ) -> ScheduleEntry:
+        """Create or replace one entry; ``base_updated_at`` guards an edit."""
+        self.assert_writable()
+        if base_updated_at is not None:
+            current = load_schedule_entry(self.root, entry.id)
+            if current is None or current.updated_at != base_updated_at:
+                raise ScheduleConflictError("schedule entry changed since it was read")
+        if not entry.origin_machine_id:
+            entry = entry.model_copy(update={"origin_machine_id": self.machine.id})
+        save_schedule_entry(self.root, entry)
+        self.sync.schedule_commit(message)
+        return entry
+
+    def delete_schedule_entry(self, entry_id: str) -> bool:
+        self.assert_writable()
+        deleted = delete_entry_file(self.root, entry_id)
+        if deleted:
+            self.sync.schedule_commit(f"delete schedule entry {entry_id}")
+        return deleted
+
+    def _delete_project_schedule(self, pid: str) -> None:
+        for entry in list_schedule_entries(self.root):
+            if entry.project_id == pid:
+                delete_entry_file(self.root, entry.id)
+
     def create_project(self, project: Project) -> Project:
         self.assert_writable()
         if project.persistence_mode is ProjectPersistenceMode.REMOTE:
@@ -1019,6 +1107,7 @@ class Store:
             return False
         shutil.rmtree(d)
         self.remove_project_from_home(pid)
+        self._delete_project_schedule(pid)
         self._last_activity_index.pop(pid, None)
         self._node_summary_index.pop(pid, None)
         self.sync.schedule_commit(f"delete project {pid}")
