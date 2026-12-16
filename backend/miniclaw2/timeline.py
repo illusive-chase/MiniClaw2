@@ -15,8 +15,10 @@ Two kinds of durable record live at the metadata root and travel with sync:
     that is settled by ``updated_at`` (local wins a tie) during the merge.
 
 Everything else the timeline draws is derived on read from node records and
-never stored: per-day activity, errors, artifacts, who is waiting for a
-human, and the execution state of a dispatched todo.
+never stored: per-day finished steps, who is waiting for a human, and the
+execution state of a dispatched todo. Failures and published artifacts are
+deliberately not derived — the timeline answers "what got done", and a step
+that failed and was fixed by a rerun should not leave a mark.
 """
 
 from __future__ import annotations
@@ -75,11 +77,17 @@ class TimelineWatch(BaseModel):
     projects: list[str] = Field(default_factory=list)
     #: True until the user reorders by hand; the client then keeps the order.
     auto_ordered: bool = True
+    #: Lanes the user took off the timeline. They stay out of the rows but are
+    #: still listed by the project, so restoring one is a single click and the
+    #: entries inside it never look deleted.
+    hidden_lanes: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _unique(self) -> "TimelineWatch":
         if len(set(self.projects)) != len(self.projects):
             raise ValueError("a project appears twice on the timeline")
+        if len(set(self.hidden_lanes)) != len(self.hidden_lanes):
+            raise ValueError("a direction is hidden twice on the timeline")
         return self
 
     def revision(self) -> str:
@@ -116,8 +124,11 @@ def reconcile_timeline(
     """Drop projects that are gone; seed a missing list from ``seed``.
 
     Unlike ``home.json`` the watch list is a *subset*: a project created on
-    another device does not join it on its own. Returns the converged list and
-    whether it differs from the input (``None`` always counts as changed).
+    another device does not join it on its own. Hidden lanes are kept as-is
+    here — a lane that no longer exists is harmless, and dropping it would
+    resurrect it (visible again) the moment it reappeared. Returns the
+    converged list and whether it differs from the input (``None`` always
+    counts as changed).
     """
     active = set(active_ids)
     if watch is None:
@@ -133,8 +144,10 @@ def merge_timeline(base: Path, local: Path, remote: Path) -> None:
 
     Removals on either side are honoured, additions from the remote are
     appended after the local order, and ``auto_ordered`` turns false as soon
-    as either side has ordered by hand. The result is written to both sides so
-    Git sees no difference to merge.
+    as either side has ordered by hand. Hidden lanes union: a lane hidden on
+    either side stays hidden, and a lane the ancestor had hidden but a side
+    showed again (an explicit restore) wins over the ancestor. The result is
+    written to both sides so Git sees no difference to merge.
     """
     paths = [root / TIMELINE_FILENAME for root in (base, local, remote)]
     if not any(path.exists() for path in paths):
@@ -153,9 +166,19 @@ def merge_timeline(base: Path, local: Path, remote: Path) -> None:
     for project_id in theirs.projects:
         if project_id not in removed and project_id not in merged:
             merged.append(project_id)
+    # A side that no longer hides a lane the ancestor hid means the user put
+    # it back, so that lane is not re-hidden by the other side's older copy.
+    restored = set(ancestor.hidden_lanes) - set(ours.hidden_lanes)
+    restored |= set(ancestor.hidden_lanes) - set(theirs.hidden_lanes)
+    hidden = [
+        lane_id
+        for lane_id in dict.fromkeys([*ours.hidden_lanes, *theirs.hidden_lanes])
+        if lane_id not in restored
+    ]
     result = TimelineWatch(
         projects=merged,
         auto_ordered=ours.auto_ordered and theirs.auto_ordered,
+        hidden_lanes=hidden,
     )
     payload = result.model_dump()
     atomic_json(local / TIMELINE_FILENAME, payload)
@@ -376,12 +399,9 @@ RUNNING_STATES = frozenset({"running", "queued"})
 @dataclass
 class DayCell:
     done: int = 0
-    errors: int = 0
-    artifacts: int = 0
-    #: Up to a few step labels for the hover card.
+    #: Every step that finished that day, not a sample: the day panel lists
+    #: them all and loads one node's detail on demand.
     samples: list[dict[str, Any]] = field(default_factory=list)
-    artifact_names: list[str] = field(default_factory=list)
-    error_node_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -392,8 +412,9 @@ class RowActivity:
     last_activity_at: float | None = None
 
 
-SAMPLES_PER_DAY = 3
-ARTIFACT_NAMES_PER_DAY = 4
+#: A day with more finished steps than this is pathological; the cap keeps one
+#: corrupt node history from bloating every timeline read.
+MAX_SAMPLES_PER_DAY = 200
 
 
 def local_day(timestamp: float, tz_offset_minutes: int) -> str:
@@ -435,10 +456,14 @@ def accumulate(
     """Fold one node record into its project row and (optionally) lane row.
 
     ``rows`` is keyed ``""`` for the project row and the lane id for lanes.
-    Errors that a later rerun of the same node line fixed are not filtered
-    here; the error marker means "something failed that day", which is what
-    the user scanning for trouble wants to see.
+    Only work the timeline draws is counted: a ``kind="op"`` node is Git
+    bookkeeping (commit, pull --rebase) rather than a step, and a failed node
+    is left out entirely — the timeline shows what got done, not the noise
+    around it. A task that was fixed by a rerun therefore reads as one
+    finished step, and nothing else.
     """
+    if payload.get("kind") == "op":
+        return
     state = payload.get("state")
     if not isinstance(state, str) or state == "virtual":
         return
@@ -459,29 +484,15 @@ def accumulate(
         elif state in RUNNING_STATES:
             row.running += 1
     finished = payload.get("finished_at")
-    if state not in ("done", "error") or not isinstance(finished, (int, float)):
+    if state != "done" or not isinstance(finished, (int, float)):
         return
     day = local_day(float(finished), tz_offset_minutes)
     if day < start or day > end:
         return
-    published = [
-        artifact.get("name")
-        for artifact in payload.get("artifacts") or []
-        if isinstance(artifact, dict) and artifact.get("status") == "published"
-    ]
     for row in targets:
         cell = row.days.setdefault(day, DayCell())
-        if state == "done":
-            cell.done += 1
-        else:
-            cell.errors += 1
-            cell.error_node_ids.append(str(payload.get("id")))
-        if published:
-            cell.artifacts += len(published)
-            for name in published:
-                if len(cell.artifact_names) < ARTIFACT_NAMES_PER_DAY and isinstance(name, str):
-                    cell.artifact_names.append(name)
-        if len(cell.samples) < SAMPLES_PER_DAY:
+        cell.done += 1
+        if len(cell.samples) < MAX_SAMPLES_PER_DAY:
             cell.samples.append({
                 "node_id": payload.get("id"),
                 "label": _label(payload),
@@ -535,7 +546,7 @@ def now() -> float:
 
 
 _FACT_KEYS = (
-    "id", "state", "planspace_id", "summary", "prompt", "prompt_draft",
+    "id", "kind", "state", "planspace_id", "summary", "prompt", "prompt_draft",
     "created_at", "started_at", "finished_at", "proposed_by",
 )
 
@@ -545,7 +556,8 @@ class TimelineNodeIndex:
 
     The same trade as ``ActiveNodesIndex``: building ``Node`` models for every
     record on every timeline read is what this avoids. Only the handful of
-    fields the timeline draws are kept, plus published artifact names.
+    fields the timeline draws are kept — ``kind`` included, so Git ops can be
+    recognised without loading the whole record.
     """
 
     def __init__(self) -> None:
@@ -580,11 +592,6 @@ class TimelineNodeIndex:
             if not isinstance(raw, dict) or not isinstance(raw.get("id"), str):
                 continue
             facts = {name: raw.get(name) for name in _FACT_KEYS}
-            facts["artifacts"] = [
-                {"name": artifact.get("name"), "status": artifact.get("status")}
-                for artifact in raw.get("artifacts") or []
-                if isinstance(artifact, dict)
-            ]
             fresh[key] = (signature[0], signature[1], facts)
             out.append(facts)
         self._cache[project_id] = fresh

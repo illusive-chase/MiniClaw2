@@ -1094,6 +1094,64 @@ body.home-dragging * {
   from { opacity: 0; transform: translate(-50%, 8px); }
 }
 
+/* Timeline. Every transition here is about keeping the user oriented while
+ * the axis rescales: the day grid, the rows that swap places, and the lane
+ * block that opens under a project all move rather than jump.
+ *
+ * Only painted, non-draggable marks carry `tl-cell`: a todo pill that dragged
+ * with a 220ms `left` transition would lag behind the pointer. */
+.tl-cell {
+  transition:
+    left var(--tl-dur, 220ms) var(--ease-out),
+    width var(--tl-dur, 220ms) var(--ease-out);
+}
+.tl-track {
+  transition: width var(--tl-dur, 220ms) var(--ease-out);
+}
+.tl-row {
+  transition: transform var(--dur-base) var(--ease-out);
+}
+.tl-lanes {
+  transition:
+    height var(--dur-base) var(--ease-out),
+    opacity var(--dur-base) var(--ease-out);
+}
+/* A lane that is still collapsing keeps its content from peeking out. */
+.tl-lanes[style*="height: 0px"] {
+  opacity: 0;
+}
+
+/* The free-zoom slider: a thin rail with a brand thumb, matching the
+ * segmented control's radius rather than the browser default. */
+.mc-range {
+  height: 4px;
+  appearance: none;
+  border-radius: 9999px;
+  background: rgb(var(--border));
+  outline: none;
+}
+.mc-range::-webkit-slider-thumb {
+  width: 13px;
+  height: 13px;
+  appearance: none;
+  border-radius: 9999px;
+  background: rgb(var(--brand));
+  border: 2px solid rgb(var(--surface-raised));
+  box-shadow: 0 1px 3px rgb(var(--shadow) / 0.25);
+  transition: transform var(--dur-quick) var(--ease-out);
+}
+.mc-range::-webkit-slider-thumb:hover,
+.mc-range:focus-visible::-webkit-slider-thumb {
+  transform: scale(1.15);
+}
+.mc-range::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  background: rgb(var(--brand));
+  border: 2px solid rgb(var(--surface-raised));
+}
+
 /* Reduced motion: no jiggle, no scale; a static dashed edge marks edit mode,
  * and every one-shot entrance shrinks to a short fade. */
 @media (prefers-reduced-motion: reduce) {

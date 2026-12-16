@@ -359,6 +359,7 @@ class ReplaceTimelineWatchRequest(BaseModel):
     projects: list[str]
     auto_ordered: bool
     base_revision: str
+    hidden_lanes: list[str] = Field(default_factory=list)
 
 
 class CreateScheduleEntryRequest(BaseModel):
@@ -1955,7 +1956,11 @@ def create_app(
     def put_timeline_watch(req: ReplaceTimelineWatchRequest) -> dict[str, Any]:
         try:
             saved = registry.replace_timeline_watch(
-                TimelineWatch(projects=req.projects, auto_ordered=req.auto_ordered),
+                TimelineWatch(
+                    projects=req.projects,
+                    auto_ordered=req.auto_ordered,
+                    hidden_lanes=req.hidden_lanes,
+                ),
                 base_revision=req.base_revision,
             )
         except TimelineConflictError as exc:
@@ -1967,6 +1972,7 @@ def create_app(
             "revision": saved.revision(),
             "projects": saved.projects,
             "auto_ordered": saved.auto_ordered,
+            "hidden_lanes": saved.hidden_lanes,
         }
 
     @app.post("/schedule", response_model=dict[str, Any])

@@ -1,20 +1,29 @@
 import {
-  Fragment,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { ChevronDown, ChevronRight, Link2, Plus, Star, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  Plus,
+  Settings2,
+  Star,
+} from "lucide-react";
 
 import { ApiError } from "../../api";
 import { hueSwatchClass } from "../../projectIcons";
 import {
   ENTRY_LABEL,
-  SPAN_DAYS,
+  SCALE_LABEL,
+  SCALE_ORDER,
+  SCALE_WINDOW,
+  snapWindow,
   addDays,
   createScheduleEntry,
   dayDiff,
@@ -25,50 +34,44 @@ import {
   isTodoDone,
   putTimelineWatch,
   readExpanded,
-  readSpan,
+  readWindow,
+  scaleOf,
   shortDay,
+  sliderToWindow,
   todayKey,
   todoUrgency,
   updateScheduleEntry,
-  weekdayOf,
+  windowShape,
+  windowToSlider,
   writeExpanded,
-  writeSpan,
+  writeWindow,
   type DayCell,
   type EntryFields,
-  type EntryType,
   type ProjectRow,
   type RowActivity,
   type ScheduleEntry,
+  type TimelineScale,
   type TimelineSnapshot,
-  type TimelineSpan,
 } from "../../timeline";
 import type { ActiveNodeEntry, SessionInfo } from "../../types";
 import { ProjectGlyph } from "../ProjectGlyph";
-import { SegmentedControl } from "../SegmentedControl";
 import { TimelinePanel, todoStatusLine, type PanelSubject } from "./TimelinePanel";
 
 const HEAD_WIDTH = 216;
 const ROW_HEIGHT = 48;
 const LANE_HEIGHT = 32;
-/** Undated drawer and global strip sit in the same column grid. */
-const GLOBAL_HEIGHT = 28;
 const REFRESH_MS = 30_000;
+/** Pointer travel before a press counts as a drag rather than a click. */
+const DRAG_SLOP = 4;
 
 type Props = {
   sessions: SessionInfo[];
   /** Live feed; a change here triggers a quiet refetch of derived activity. */
   activeEntries: ActiveNodeEntry[];
-  onOpenNode: (projectId: string, nodeId: string) => void;
-  onOpenProject: (session: SessionInfo) => void;
+  /** Opens a project's canvas in its own tab, optionally focused on a node. */
+  onOpenCanvas: (projectId: string, nodeId?: string | null) => void;
   onError: (message: string) => void;
   onToast: (message: string) => void;
-};
-
-type Composer = {
-  projectId: string | null;
-  planspaceId: string | null;
-  day: string | null;
-  type: EntryType;
 };
 
 /* Four-step ramp on the project's own hue: 0 / 1–2 / 3–5 / 6+. */
@@ -85,8 +88,13 @@ function errorText(err: unknown): string {
   return String(err);
 }
 
-export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProject, onError, onToast }: Props) {
-  const [span, setSpan] = useState<TimelineSpan>(() => readSpan());
+/** A pending left-drag across the plot: one day, or a span of them. */
+type Selection = { from: string; to: string } | null;
+
+type Menu = { x: number; y: number; projectId: string; planspaceId: string | null };
+
+export function TimelineView({ sessions, activeEntries, onOpenCanvas, onError, onToast }: Props) {
+  const [windowDays, setWindowDays] = useState<number>(() => readWindow());
   /* The visible window is anchored on `focus` (the today line by default). */
   const [focus, setFocus] = useState<string>(() => todayKey());
   const [snapshot, setSnapshot] = useState<TimelineSnapshot | null>(null);
@@ -94,19 +102,22 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(readExpanded()));
   const [subject, setSubject] = useState<PanelSubject>(null);
-  const [composer, setComposer] = useState<Composer | null>(null);
-  const [adding, setAdding] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [hover, setHover] = useState<{ x: number; y: number; row: RowActivity; name: string; day: string } | null>(null);
+  const [selection, setSelection] = useState<Selection>(null);
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const [hoverInfo, setHoverInfo] = useState<{ day: string; label: string; cell: DayCell } | null>(null);
+  /* Sorting is opt-in per project: right-click a row head to enable it. */
+  const [sortEnabledFor, setSortEnabledFor] = useState<string | null>(null);
   const [dragOrder, setDragOrder] = useState<string[] | null>(null);
+  const [dragRow, setDragRow] = useState<{ id: string; from: number; to: number; dy: number } | null>(null);
   const [onlyFlagged, setOnlyFlagged] = useState(false);
+  const [pan, setPan] = useState<number | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [bodyWidth, setBodyWidth] = useState(960);
   const hoverRef = useRef<{ projectId: string | null; planspaceId: string | null; day: string } | null>(null);
   const requestRef = useRef(0);
 
   const today = todayKey();
-  const shape = SPAN_DAYS[span];
+  const shape = windowShape(windowDays);
   const start = addDays(focus, -shape.past);
   const end = addDays(focus, shape.future);
   const dayCount = dayDiff(start, end) + 1;
@@ -114,6 +125,7 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
   const plotWidth = Math.max(bodyWidth - HEAD_WIDTH, 240);
   const dayWidth = plotWidth / dayCount;
   const xOf = (day: string) => dayDiff(start, day) * dayWidth;
+  const snapped = scaleOf(windowDays);
 
   /* ---- data ---- */
 
@@ -130,8 +142,18 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
     }
   }, [start, end, onError]);
 
+  /* A scale drag re-derives `start`/`end` on every step; coalesce those into
+   * one read so the slider stays smooth instead of queueing a request per
+   * pixel. The first load still runs immediately. */
+  const firstLoad = useRef(true);
   useEffect(() => {
-    void load();
+    if (firstLoad.current) {
+      firstLoad.current = false;
+      void load();
+      return;
+    }
+    const timer = window.setTimeout(() => void load(true), 160);
+    return () => window.clearTimeout(timer);
   }, [load]);
 
   /* Node transitions arrive on the workspace feed; derived activity follows
@@ -158,13 +180,12 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
     return () => observer.disconnect();
   }, []);
 
-  useEffect(() => writeSpan(span), [span]);
+  useEffect(() => writeWindow(windowDays), [windowDays]);
   useEffect(() => writeExpanded([...expanded]), [expanded]);
 
   const rows = snapshot?.rows ?? [];
   const entries = snapshot?.entries ?? [];
   const watch = snapshot?.watch ?? null;
-  const byProject = useMemo(() => new Map(sessions.map((session) => [session.id, session])), [sessions]);
 
   const orderedRows = useMemo(() => {
     const order = dragOrder ?? watch?.projects ?? [];
@@ -185,18 +206,21 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
     if (!onlyFlagged) return list;
     return list.filter((row) =>
       row.waiting.length > 0
-      || Object.values(row.days).some((cell) => cell.errors > 0)
       || entries.some((entry) => entry.project_id === row.project_id && entry.type === "todo" && todoUrgency(entry, today) !== "done"),
     );
   }, [dragOrder, entries, onlyFlagged, rows, today, watch]);
 
   /* ---- watch list edits ---- */
 
-  const saveWatch = useCallback(async (projects: string[], autoOrdered: boolean) => {
+  const saveWatch = useCallback(async (
+    projects: string[],
+    autoOrdered: boolean,
+    hiddenLanes?: string[],
+  ) => {
     if (!watch) return;
     setBusy(true);
     try {
-      await putTimelineWatch(projects, autoOrdered, watch.revision);
+      await putTimelineWatch(projects, autoOrdered, watch.revision, hiddenLanes ?? watch.hidden_lanes);
       await load(true);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -216,8 +240,17 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
   };
   const addWatch = (projectId: string) => {
     if (!watch || watch.projects.includes(projectId)) return;
-    setAdding(false);
     void saveWatch([...orderedRows.map((row) => row.project_id), projectId], watch.auto_ordered);
+  };
+  const hideLane = (planspaceId: string) => {
+    if (!watch || watch.hidden_lanes.includes(planspaceId)) return;
+    /* Hiding a lane is a visibility choice, not an ordering one: the automatic
+     * order keeps running for a user who never dragged a row by hand. */
+    void saveWatch(watch.projects, watch.auto_ordered, [...watch.hidden_lanes, planspaceId]);
+  };
+  const showLane = (planspaceId: string) => {
+    if (!watch) return;
+    void saveWatch(watch.projects, watch.auto_ordered, watch.hidden_lanes.filter((id) => id !== planspaceId));
   };
   const autoPick = () => {
     const recent = sessions
@@ -226,43 +259,6 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
       .slice(0, 5)
       .map((session) => session.id);
     void saveWatch(recent, true);
-  };
-
-  /* Row reorder: pointer drag on the row head, committed on release. */
-  const dragRef = useRef<{ id: string; startY: number; order: string[]; moved: boolean } | null>(null);
-  const onHeadPointerDown = (event: ReactPointerEvent<HTMLDivElement>, projectId: string) => {
-    if (event.button !== 0 || (event.target as HTMLElement).closest("button")) return;
-    const order = orderedRows.map((row) => row.project_id);
-    dragRef.current = { id: projectId, startY: event.clientY, order, moved: false };
-    const move = (moveEvent: PointerEvent) => {
-      const drag = dragRef.current;
-      if (!drag) return;
-      const delta = moveEvent.clientY - drag.startY;
-      if (!drag.moved && Math.abs(delta) < 6) return;
-      drag.moved = true;
-      const from = drag.order.indexOf(drag.id);
-      const to = Math.max(0, Math.min(drag.order.length - 1, from + Math.round(delta / ROW_HEIGHT)));
-      const next = [...drag.order];
-      next.splice(from, 1);
-      next.splice(to, 0, drag.id);
-      setDragOrder(next);
-    };
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      const drag = dragRef.current;
-      dragRef.current = null;
-      setDragOrder((current) => {
-        if (drag?.moved && current && watch) {
-          const hidden = watch.projects.filter((id) => !current.includes(id));
-          void saveWatch([...current, ...hidden], false).then(() => setDragOrder(null));
-          return current;
-        }
-        return null;
-      });
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
   };
 
   /* ---- entry edits ---- */
@@ -291,8 +287,7 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
     const ok = await mutate(async () => {
       created = await createScheduleEntry(fields);
     }, "保存失败");
-    if (ok) setComposer(null);
-    return created as ScheduleEntry | null;
+    return ok ? (created as unknown as ScheduleEntry) : null;
   };
   const saveEntry = (entry: ScheduleEntry, fields: Partial<EntryFields>) =>
     mutate(() => updateScheduleEntry(entry, fields), "保存失败").then(() => undefined);
@@ -305,39 +300,51 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
     target: { planspace_id: string } | { new_direction_title: string },
   ) =>
     mutate(() => dispatchScheduleEntry(entry, target), "下发失败").then((ok) => {
-      if (ok) onToast(`已下发「${entry.title}」为待执行步骤`);
+      if (ok) onToast(`已下发「${entry.title}」为待办步骤`);
     });
 
   /* ---- keyboard ---- */
 
+  const goBack = useCallback(() => {
+    setSubject((current) => {
+      if (current?.kind === "node") return current.from;
+      if (current?.kind === "entry" && current.from) return current.from;
+      return null;
+    });
+  }, []);
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      if (target && (target.closest("input, textarea, select, [contenteditable='true']"))) return;
+      if (target && target.closest("input, textarea, select, [contenteditable='true']")) return;
       if (event.key === "Escape") {
-        if (composer) setComposer(null);
-        else if (adding) setAdding(false);
+        if (menu) setMenu(null);
+        else if (selection) setSelection(null);
+        else if (subject?.kind === "node" || (subject?.kind === "entry" && subject.from)) goBack();
         else setSubject(null);
       } else if ((event.key === "n" || event.key === "N") && !event.metaKey && !event.ctrlKey && hoverRef.current) {
         event.preventDefault();
         const spot = hoverRef.current;
-        setComposer({
-          projectId: spot.projectId,
-          planspaceId: spot.planspaceId,
-          day: spot.day,
-          type: spot.day < today ? "note" : "todo",
-        });
+        setSubject({ kind: "day", projectId: spot.projectId, planspaceId: spot.planspaceId, day: spot.day });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [adding, composer, today]);
+  }, [goBack, menu, selection, subject]);
 
-  /* ---- derived per-row entry sets ---- */
+  /* ---- derived ---- */
+
+  /** Lane ids the user removed from the timeline; their entries stay out of
+   * the project row too, so a removed direction leaves no trace behind. */
+  const hiddenLaneIds = useMemo(
+    () => new Set(rows.flatMap((row) => row.hidden_lanes.map((lane) => lane.planspace_id))),
+    [rows],
+  );
 
   const entriesFor = (projectId: string | null, planspaceId: string | null, lanesShown: boolean) =>
     entries.filter((entry) => {
       if (entry.project_id !== projectId) return false;
+      if (entry.planspace_id && hiddenLaneIds.has(entry.planspace_id)) return false;
       if (planspaceId) return entry.planspace_id === planspaceId;
       /* The project row carries project-wide entries, plus lane entries while
        * the lanes are collapsed (so nothing disappears from view). */
@@ -352,19 +359,136 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
   const unwatched = sessions.filter(
     (session) => !session.archived_at && !(watch?.projects ?? []).includes(session.id),
   );
-  const sidebarOpen = subject !== null;
+
+  /* ---- panning: right-button drag moves the window sideways ---- */
+
+  const startPan = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 2) return;
+    /* A right press on a row head is that row's context menu, not a pan. */
+    if ((event.target as HTMLElement).closest("[data-row-head]")) return;
+    const originX = event.clientX;
+    let dx = 0;
+    setPan(0);
+    const move = (moveEvent: PointerEvent) => {
+      dx = moveEvent.clientX - originX;
+      setPan(dx);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setPan(null);
+      if (Math.abs(dx) >= DRAG_SLOP) {
+        setFocus((current) => addDays(current, -Math.round(dx / Math.max(dayWidth, 1))));
+      }
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  /* ---- selection: left drag picks a span of days ---- */
+
+  const trackDrag = useRef<{ x: number; day: string; moved: boolean } | null>(null);
+
+  const dayAt = (clientX: number, element: HTMLElement): string => {
+    const rect = element.getBoundingClientRect();
+    const index = Math.max(0, Math.min(dayCount - 1, Math.floor((clientX - rect.left) / dayWidth)));
+    return addDays(start, index);
+  };
+
+  const beginSelection = (
+    event: ReactPointerEvent<HTMLDivElement>,
+    projectId: string | null,
+    planspaceId: string | null,
+  ) => {
+    if (event.button !== 0) return;
+    const track = event.currentTarget;
+    const day = dayAt(event.clientX, track);
+    trackDrag.current = { x: event.clientX, day, moved: false };
+    setSelection(null);
+    /* The span lives in a ref as well as in state: the release handler needs
+     * the *last* value, and a state updater is not a place to decide what to
+     * open next. */
+    let span: { from: string; to: string } | null = null;
+    const move = (moveEvent: PointerEvent) => {
+      const drag = trackDrag.current;
+      if (!drag) return;
+      if (!drag.moved && Math.abs(moveEvent.clientX - drag.x) < DRAG_SLOP) return;
+      drag.moved = true;
+      const current = dayAt(moveEvent.clientX, track);
+      span = drag.day <= current ? { from: drag.day, to: current } : { from: current, to: drag.day };
+      setSelection(span);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      const drag = trackDrag.current;
+      trackDrag.current = null;
+      setSelection(null);
+      if (drag?.moved && span) {
+        setSubject({ kind: "range", projectId, planspaceId, from: span.from, to: span.to });
+      } else {
+        setSubject({ kind: "day", projectId, planspaceId, day: drag?.day ?? day });
+      }
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  /* ---- row reorder: only while this project's sort mode is on ---- */
+
+  const startRowDrag = (event: ReactPointerEvent<HTMLDivElement>, projectId: string) => {
+    if (event.button !== 0 || sortEnabledFor !== projectId) return;
+    event.preventDefault();
+    const order = orderedRows.map((row) => row.project_id);
+    const from = order.indexOf(projectId);
+    const originY = event.clientY;
+    let moved = false;
+    let next = order;
+    const move = (moveEvent: PointerEvent) => {
+      const dy = moveEvent.clientY - originY;
+      if (!moved && Math.abs(dy) < DRAG_SLOP) return;
+      moved = true;
+      const to = Math.max(0, Math.min(order.length - 1, from + Math.round(dy / ROW_HEIGHT)));
+      next = [...order];
+      next.splice(from, 1);
+      next.splice(to, 0, projectId);
+      /* Only the visual gap moves while dragging: `dragOrder` stays untouched,
+       * because reordering it here *and* shifting the rows would move each one
+       * twice. The order is committed on release. */
+      setDragRow({ id: projectId, from, to, dy });
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setDragRow(null);
+      /* A drag must not leave the pointer having selected another row's
+       * title text; browsers start a selection on pointermove by default. */
+      window.getSelection()?.removeAllRanges();
+      if (!moved || !watch) {
+        return;
+      }
+      setDragOrder(next);
+      const hidden = watch.projects.filter((id) => !next.includes(id));
+      void saveWatch([...next, ...hidden], false).finally(() => setDragOrder(null));
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
 
   /* ---- rendering helpers ---- */
 
-  const cellTitle = (cell: DayCell | undefined) =>
-    cell ? `完成 ${cell.done} 步${cell.errors ? ` · ${cell.errors} 个出错` : ""}${cell.artifacts ? ` · ${cell.artifacts} 个产出` : ""}` : "";
+  const openMenu = (event: ReactMouseEvent, projectId: string, planspaceId: string | null) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setMenu({ x: event.clientX, y: event.clientY, projectId, planspaceId });
+  };
 
   const renderTrack = (
     key: string,
     activity: RowActivity,
     hue: string,
     height: number,
-    projectId: string,
+    projectId: string | null,
     planspaceId: string | null,
     rowEntries: ScheduleEntry[],
     label: string,
@@ -373,72 +497,62 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
     return (
       <div
         key={key}
-        className="relative"
-        style={{ height, width: plotWidth }}
+        className="tl-track relative select-none"
+        style={{ height, width: plotWidth, touchAction: "none" }}
+        onPointerDown={(event) => beginSelection(event, projectId, planspaceId)}
+        onPointerMove={(event) => {
+          const day = dayAt(event.clientX, event.currentTarget);
+          hoverRef.current = { projectId, planspaceId, day };
+          /* Hovering fires on every pixel; only a change of day (or of the
+           * cell behind it) is worth a render of the whole plot. */
+          const cell = activity.days[day];
+          setHoverInfo((current) => {
+            if (!cell) return current === null ? current : null;
+            if (current?.day === day && current?.label === label && current.cell === cell) return current;
+            return { day, label, cell };
+          });
+        }}
         onPointerLeave={() => {
-          setHover(null);
           hoverRef.current = null;
+          setHoverInfo(null);
         }}
       >
-        {/* activity band */}
+        {/* day stripes: painted, never focusable — the track owns the pointer.
+            Keyed by slot index, not by date: a scale switch then moves each
+            stripe to its new left/width instead of tearing the whole grid
+            down and painting a fresh one. */}
         {days.map((day, index) => {
           const cell = activity.days[day];
           const level = intensity(cell?.done ?? 0);
           const past = day <= today;
           return (
-            <button
-              key={day}
-              type="button"
-              tabIndex={-1}
-              aria-label={`${label} ${formatDay(day)} ${cellTitle(cell)}`}
+            <span
+              key={index}
+              aria-hidden="true"
               className={
-                "absolute top-1/2 -translate-y-1/2 rounded-[3px] outline-none transition-[filter] hover:brightness-110 focus-visible:ring-2 focus-visible:ring-brand "
-                + (weekdayOf(day) === 0 || weekdayOf(day) === 6 ? "" : "")
+                "tl-cell absolute top-1/2 -translate-y-1/2 rounded-[3px] "
+                + (level ? iconHue : past ? "bg-surface-sunken" : "")
               }
               style={{
                 left: index * dayWidth + 1,
                 width: Math.max(dayWidth - 2, 2),
                 height: height - 14,
+                opacity: level ? RAMP_OPACITY[level] : past ? 0.7 : 1,
               }}
-              onPointerEnter={(event) => {
-                hoverRef.current = { projectId, planspaceId, day };
-                if (cell) {
-                  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-                  setHover({ x: rect.left + rect.width / 2, y: rect.bottom, row: activity, name: label, day });
-                } else {
-                  setHover(null);
-                }
-              }}
-              onClick={() => {
-                if (cell) setSubject({ kind: "day", projectId, planspaceId, day });
-              }}
-              onDoubleClick={() =>
-                setComposer({ projectId, planspaceId, day, type: day < today ? "note" : "todo" })
-              }
-            >
-              <span
-                className={"absolute inset-0 rounded-[3px] " + (level ? iconHue : past ? "bg-surface-sunken" : "")}
-                style={{ opacity: level ? RAMP_OPACITY[level] : past ? 0.7 : 1 }}
-              />
-              {cell && cell.errors > 0 && (
-                <span
-                  className="absolute -top-[5px] left-1/2 -translate-x-1/2 text-[10px] font-bold leading-none text-state-error"
-                  aria-hidden="true"
-                >
-                  ✕{cell.errors > 1 ? <sup className="text-[7px]">{cell.errors}</sup> : null}
-                </span>
-              )}
-              {cell && cell.artifacts > 0 && (
-                <span
-                  className="absolute -bottom-[6px] left-1/2 -translate-x-1/2 text-[8px] leading-none text-ink-muted"
-                  aria-hidden="true"
-                >
-                  ◆
-                </span>
-              )}
-            </button>
+            />
           );
         })}
+
+        {/* the drag-selected span */}
+        {selection && (
+          <span
+            className="pointer-events-none absolute inset-y-1 z-[1] rounded-[4px] border border-brand/60 bg-brand/15"
+            style={{
+              left: xOf(selection.from),
+              width: Math.max(xOf(selection.to) - xOf(selection.from) + dayWidth, 4),
+            }}
+          />
+        )}
 
         {/* summaries: a translucent band across their range */}
         {rowEntries.filter((entry) => entry.type === "summary" && entry.date && entry.date_end).map((entry) => {
@@ -450,8 +564,9 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
               key={entry.id}
               type="button"
               title={`总结 · ${entry.title}`}
+              onPointerDown={(event) => event.stopPropagation()}
               onClick={() => setSubject({ kind: "entry", entryId: entry.id })}
-              className="absolute bottom-0.5 h-[5px] rounded-full bg-ink/25 transition hover:bg-ink/45"
+              className="tl-cell absolute bottom-0.5 h-[5px] rounded-full bg-ink/25 transition hover:bg-ink/45"
               style={{ left: xOf(from) + 2, width: Math.max(xOf(to) - xOf(from) + dayWidth - 4, 6) }}
             />
           );
@@ -466,9 +581,10 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
               key={`flag-${entry.id}`}
               type="button"
               title={`${ENTRY_LABEL[entry.type]} · ${entry.title}`}
+              onPointerDown={(event) => event.stopPropagation()}
               onClick={() => setSubject({ kind: "entry", entryId: entry.id })}
               className={
-                "absolute top-0.5 h-[calc(100%-4px)] w-[3px] rounded-full bg-ink-strong/70 transition hover:bg-ink-strong "
+                "tl-cell absolute top-0.5 h-[calc(100%-4px)] w-[3px] rounded-full bg-ink-strong/70 transition hover:bg-ink-strong "
                 + (subject?.kind === "entry" && subject.entryId === entry.id ? "ring-2 ring-brand" : "")
               }
               style={{ left: xOf(day) + dayWidth - 4 }}
@@ -504,10 +620,11 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
         })}
 
         {/* waiting marker, only on the today line */}
-        {todayVisible && activity.waiting.length > 0 && (
+        {todayVisible && activity.waiting.length > 0 && projectId && (
           <button
             type="button"
             title={`${activity.waiting.length} 个步骤等你处理`}
+            onPointerDown={(event) => event.stopPropagation()}
             onClick={() => setSubject({ kind: "waiting", projectId })}
             className="absolute top-1/2 z-[2] grid h-[18px] min-w-[18px] -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-state-waiting px-1 text-[10px] font-bold text-white shadow-card"
             style={{ left: todayX }}
@@ -522,23 +639,6 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
             title={`${activity.running} 个步骤在跑`}
           />
         )}
-
-        {/* inline composer */}
-        {composer
-          && composer.projectId === projectId
-          && composer.planspaceId === planspaceId
-          && composer.day
-          && composer.day >= start
-          && composer.day <= end && (
-            <InlineComposer
-              composer={composer}
-              left={Math.min(xOf(composer.day), plotWidth - 280)}
-              busy={busy}
-              onType={(type) => setComposer({ ...composer, type })}
-              onCancel={() => setComposer(null)}
-              onSubmit={(title) => void createEntry(fieldsFor(composer, title))}
-            />
-          )}
       </div>
     );
   };
@@ -548,17 +648,45 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
   return (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* toolbar */}
-      <div className="flex flex-none flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 sm:px-6" style={{ paddingRight: sidebarOpen ? 380 : undefined }}>
-        <SegmentedControl<TimelineSpan>
-          value={span}
-          onChange={setSpan}
-          options={(["2w", "month", "quarter"] as TimelineSpan[]).map((value) => ({ value, label: SPAN_DAYS[value].label }))}
-          className="relative inline-flex rounded-[9px] border border-line bg-surface-sunken p-0.5"
-          optionClassName="relative z-[1] h-7 px-3 text-[12px] font-medium transition-colors"
-          activeClassName="text-ink-strong"
-          inactiveClassName="text-ink-muted hover:text-ink"
-          thumbClassName="absolute inset-y-0.5 rounded-[7px] bg-surface-raised shadow-card"
-        />
+      <div className="flex flex-none flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 sm:px-6">
+        <div className="inline-flex items-center rounded-[9px] border border-line bg-surface-sunken p-0.5">
+          {SCALE_ORDER.map((scale: TimelineScale) => (
+            <button
+              key={scale}
+              type="button"
+              aria-pressed={snapped === scale}
+              onClick={() => setWindowDays(SCALE_WINDOW[scale])}
+              className={
+                "relative z-[1] h-7 rounded-[7px] px-2.5 text-[12px] font-medium transition-colors duration-[140ms] "
+                + (snapped === scale
+                  ? "bg-surface-raised text-ink-strong shadow-card"
+                  : "text-ink-muted hover:text-ink")
+              }
+            >
+              {SCALE_LABEL[scale]}
+            </button>
+          ))}
+        </div>
+
+        {/* Free zoom: continuous, settling onto a named stop on release. */}
+        <label className="flex items-center gap-2" title="拖动调整可见天数">
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.001}
+            value={windowToSlider(windowDays)}
+            onChange={(event) => setWindowDays(sliderToWindow(Number(event.target.value)))}
+            onPointerUp={() => setWindowDays((current) => snapWindow(current))}
+            onKeyUp={() => setWindowDays((current) => snapWindow(current))}
+            aria-label="时间尺度"
+            className="mc-range w-[116px] cursor-pointer"
+          />
+          <span className="w-[46px] text-[11.5px] tabular-nums text-ink-muted">
+            {snapped ? SCALE_LABEL[snapped] : `${dayCount} 天`}
+          </span>
+        </label>
+
         <div className="flex items-center">
           <button type="button" className={TOOL} onClick={() => setFocus(addDays(focus, -Math.ceil(dayCount / 2)))} aria-label="向前">‹</button>
           <button type="button" className={TOOL + " px-2.5"} onClick={() => setFocus(today)} disabled={focus === today}>今天</button>
@@ -570,38 +698,18 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
           <input type="checkbox" checked={onlyFlagged} onChange={(event) => setOnlyFlagged(event.target.checked)} className="accent-[rgb(var(--brand))]" />
           只看有事项的项目
         </label>
-        <div className="relative">
-          <button type="button" className={TOOL + " gap-1 px-2.5"} onClick={() => setAdding((value) => !value)} disabled={!watch}>
-            <Plus size={14} /> 添加项目
-          </button>
-          {adding && (
-            <div className="absolute right-0 top-9 z-50 max-h-[320px] w-[260px] overflow-y-auto rounded-[12px] border border-line bg-surface-raised p-1.5 shadow-[0_12px_32px_rgb(var(--shadow)/0.18)]">
-              {unwatched.length === 0 && <div className="px-2 py-3 text-[12px] text-ink-muted">所有项目都已在时间线上。</div>}
-              {unwatched.map((session) => (
-                <button
-                  key={session.id}
-                  type="button"
-                  onClick={() => addWatch(session.id)}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] text-ink hover:bg-surface-sunken"
-                >
-                  <ProjectGlyph icon={session.icon} size={20} />
-                  <span className="truncate">{session.name?.trim() || "未命名"}</span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        <AddProject unwatched={unwatched} disabled={!watch} onAdd={addWatch} />
         <button
           type="button"
           className={TOOL + " gap-1 px-2.5"}
-          onClick={() => setComposer({ projectId: null, planspaceId: null, day: null, type: "todo" })}
+          onClick={() => setSubject({ kind: "day", projectId: null, planspaceId: null, day: today })}
         >
           <Plus size={14} /> 新建日程
         </button>
       </div>
 
       {overdue.length > 0 && (
-        <div className="flex flex-none items-center gap-2 border-b border-state-error/25 bg-state-error-soft px-6 py-1.5 text-[12px] text-state-error" style={{ paddingRight: sidebarOpen ? 380 : undefined }}>
+        <div className="flex flex-none items-center gap-2 border-b border-state-error/25 bg-state-error-soft px-6 py-1.5 text-[12px] text-state-error">
           <span className="font-medium">{overdue.length} 个待办已逾期</span>
           {overdue.slice(0, 3).map((entry) => (
             <button key={entry.id} type="button" className="truncate underline-offset-2 hover:underline" onClick={() => setSubject({ kind: "entry", entryId: entry.id })}>
@@ -611,162 +719,213 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
         </div>
       )}
 
-      <div className="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden" style={{ paddingRight: sidebarOpen ? 360 : 0 }}>
+      <div
+        className="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+        onPointerDown={startPan}
+        onContextMenu={(event) => {
+          /* Right-drag pans; a right press on a row head opens its own menu. */
+          if (!(event.target as HTMLElement).closest("[data-row-head]")) event.preventDefault();
+        }}
+      >
         <div ref={bodyRef} className="relative min-w-0 pb-24">
-          {/* axis */}
-          <div className="sticky top-0 z-20 flex border-b border-line bg-surface/95 backdrop-blur" style={{ height: 30 }}>
-            <div className="flex-none border-r border-line" style={{ width: HEAD_WIDTH }} />
-            <div className="relative" style={{ width: plotWidth }}>
-              {days.map((day, index) => {
-                const step = dayWidth < 14 ? 7 : dayWidth < 28 ? 2 : 1;
-                const first = day.endsWith("-01");
-                if (index % step !== 0 && !first) return null;
-                return (
-                  <span
-                    key={day}
-                    className={
-                      "absolute top-1/2 -translate-y-1/2 whitespace-nowrap text-[10.5px] "
-                      + (day === today ? "font-semibold text-brand" : first ? "font-medium text-ink" : "text-ink-subtle")
-                    }
-                    style={{ left: index * dayWidth + 2 }}
-                  >
-                    {first || index === 0 ? shortDay(day) : day.slice(8).replace(/^0/, "")}
-                  </span>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* global strip */}
-          {globalEntries.length > 0 && (
-            <div className="flex border-b border-line/60" style={{ height: GLOBAL_HEIGHT }}>
-              <div className="flex flex-none items-center border-r border-line px-4 text-[11.5px] text-ink-muted" style={{ width: HEAD_WIDTH }}>全局</div>
+          <div style={{ transform: pan === null ? undefined : `translateX(${pan}px)` }}>
+            {/* axis */}
+            <div className="sticky top-0 z-20 flex border-b border-line bg-surface/95 backdrop-blur" style={{ height: 30 }}>
+              <div className="flex-none border-r border-line" style={{ width: HEAD_WIDTH }} />
               <div className="relative" style={{ width: plotWidth }}>
-                {globalEntries.filter((entry) => entry.date && entry.date >= start && entry.date <= end).map((entry) => (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    onClick={() => setSubject({ kind: "entry", entryId: entry.id })}
-                    className="absolute top-1/2 max-w-[160px] -translate-y-1/2 truncate rounded-full border border-line bg-surface-raised px-2 py-0.5 text-[11px] text-ink hover:border-line-strong"
-                    style={{ left: xOf(entry.date!) }}
-                    title={`${ENTRY_LABEL[entry.type]} · ${entry.title}`}
-                  >
-                    {entry.type === "milestone" ? "⚑ " : ""}{entry.title}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* rows */}
-          {orderedRows.map((row) => {
-            const open = expanded.has(row.project_id);
-            const session = byProject.get(row.project_id);
-            const errorDays = Object.values(row.days).filter((cell) => cell.errors > 0).length;
-            const rowEntries = entriesFor(row.project_id, null, open && row.lanes.length > 0);
-            const milestones = entries.filter(
-              (entry) => entry.project_id === row.project_id && entry.type === "milestone" && entry.date && entry.date >= start && entry.date <= end,
-            );
-            const lanesShown = open ? row.lanes : [];
-            const blockHeight = ROW_HEIGHT + lanesShown.length * LANE_HEIGHT;
-            const status = [
-              row.waiting.length ? `⏳ ${row.waiting.length} 待处理` : "",
-              errorDays ? `⚠ ${errorDays} 天出错` : "",
-              `${row.lanes.length} 个方向`,
-            ].filter(Boolean).join(" · ");
-            return (
-              <div
-                key={row.project_id}
-                className={"group/row relative border-b border-line/60 " + (dragOrder && dragRef.current?.id === row.project_id ? "bg-surface-sunken" : "")}
-              >
-                <div className="flex" style={{ height: ROW_HEIGHT }}>
-                  <div
-                    className="flex flex-none cursor-grab items-center gap-2 border-r border-line pl-2 pr-2 active:cursor-grabbing"
-                    style={{ width: HEAD_WIDTH }}
-                    onPointerDown={(event) => onHeadPointerDown(event, row.project_id)}
-                  >
-                    <button
-                      type="button"
-                      aria-label={open ? "收起方向" : "展开方向"}
-                      disabled={row.lanes.length === 0}
-                      onClick={() =>
-                        setExpanded((current) => {
-                          const next = new Set(current);
-                          if (next.has(row.project_id)) next.delete(row.project_id);
-                          else next.add(row.project_id);
-                          return next;
-                        })
-                      }
-                      className="grid h-6 w-5 flex-none place-items-center rounded text-ink-subtle hover:text-ink disabled:opacity-30"
-                    >
-                      {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                    </button>
-                    <button
-                      type="button"
-                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                      onClick={() => session && onOpenProject(session)}
-                      title="打开项目画布"
-                    >
-                      <ProjectGlyph icon={row.icon} size={28} className={row.bound_here ? "" : "opacity-60"} />
-                      <span className="min-w-0">
-                        <span className="block truncate text-[13px] font-medium text-ink-strong">{row.name || "未命名"}</span>
-                        <span className="block truncate text-[10.5px] text-ink-muted">{status}</span>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => unwatch(row.project_id)}
-                      title="取消关注"
-                      aria-label="取消关注"
-                      className="hidden h-6 w-6 flex-none place-items-center rounded text-ink-subtle hover:text-state-waiting group-hover/row:grid"
-                    >
-                      <Star size={13} fill="currentColor" />
-                    </button>
-                  </div>
-                  {renderTrack(row.project_id, row, row.icon.hue, ROW_HEIGHT, row.project_id, null, rowEntries, row.name)}
-                </div>
-                {lanesShown.map((lane) => (
-                  <div key={lane.planspace_id} className="flex border-t border-dashed border-line/50" style={{ height: LANE_HEIGHT }}>
-                    <div className="flex flex-none items-center gap-1.5 border-r border-line pl-9 pr-2" style={{ width: HEAD_WIDTH }}>
-                      <span className="truncate text-[11.5px] text-ink-muted" title={lane.title}>{lane.title}</span>
-                      {lane.waiting.length > 0 && <span className="text-[10px] text-state-waiting">⏳{lane.waiting.length}</span>}
-                    </div>
-                    {renderTrack(lane.planspace_id, lane, row.icon.hue, LANE_HEIGHT, row.project_id, lane.planspace_id, entriesFor(row.project_id, lane.planspace_id, true), `${row.name} / ${lane.title}`)}
-                  </div>
-                ))}
-                {/* milestones span the whole project block */}
-                {milestones.map((entry) => {
-                  const left = HEAD_WIDTH + xOf(entry.date!) + dayWidth / 2;
-                  const countdown = dayDiff(today, entry.date!);
+                {days.map((day, index) => {
+                  const step = dayWidth < 14 ? 7 : dayWidth < 28 ? 2 : 1;
+                  const first = day.endsWith("-01");
+                  if (index % step !== 0 && !first) return null;
                   return (
-                    <Fragment key={entry.id}>
-                      <span
-                        className="pointer-events-none absolute top-0 z-[1] border-l-[1.5px] border-dashed border-ink/50"
-                        style={{ left, height: blockHeight }}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setSubject({ kind: "entry", entryId: entry.id })}
-                        className="absolute top-0 z-[3] max-w-[140px] truncate rounded-r-md bg-ink-strong px-1.5 py-[1px] text-[10px] font-medium text-surface"
-                        style={{ left }}
-                        title={`里程碑 · ${entry.title}`}
-                      >
-                        ⚑ {entry.title}{countdown >= 0 && countdown <= 7 ? ` · D-${countdown}` : ""}
-                      </button>
-                    </Fragment>
+                    <span
+                      key={day}
+                      className={
+                        "tl-cell absolute top-1/2 -translate-y-1/2 whitespace-nowrap text-[10.5px] "
+                        + (day === today ? "font-semibold text-brand" : first ? "font-medium text-ink" : "text-ink-subtle")
+                      }
+                      style={{ left: index * dayWidth + 2 }}
+                    >
+                      {first || index === 0 ? shortDay(day) : day.slice(8).replace(/^0/, "")}
+                    </span>
                   );
                 })}
               </div>
-            );
-          })}
+            </div>
 
-          {/* today line */}
-          {todayVisible && (
-            <span
-              className="pointer-events-none absolute bottom-0 top-[30px] z-[1] w-px bg-brand/70"
-              style={{ left: HEAD_WIDTH + todayX }}
-            />
-          )}
+            {/* global strip */}
+            {globalEntries.length > 0 && (
+              <div className="flex border-b border-line/60" style={{ height: 28 }}>
+                <div className="flex flex-none items-center border-r border-line px-4 text-[11.5px] text-ink-muted" style={{ width: HEAD_WIDTH }}>全局</div>
+                <div className="relative" style={{ width: plotWidth }}>
+                  {globalEntries.filter((entry) => entry.date && entry.date >= start && entry.date <= end).map((entry) => (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      onClick={() => setSubject({ kind: "entry", entryId: entry.id })}
+                      className="tl-cell absolute top-1/2 max-w-[160px] -translate-y-1/2 truncate rounded-full border border-line bg-surface-raised px-2 py-0.5 text-[11px] text-ink hover:border-line-strong"
+                      style={{ left: xOf(entry.date!) }}
+                      title={`${ENTRY_LABEL[entry.type]} · ${entry.title}`}
+                    >
+                      {entry.type === "milestone" ? "⚑ " : ""}{entry.title}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* rows */}
+            {orderedRows.map((row, index) => {
+              const open = expanded.has(row.project_id);
+              const rowEntries = entriesFor(row.project_id, null, open && row.lanes.length > 0);
+              const milestones = entries.filter(
+                (entry) => entry.project_id === row.project_id && entry.type === "milestone" && entry.date && entry.date >= start && entry.date <= end,
+              );
+              const lanesShown = open ? row.lanes : [];
+              const blockHeight = ROW_HEIGHT + lanesShown.length * LANE_HEIGHT;
+              const status = [
+                row.waiting.length ? `⏳ ${row.waiting.length} 待处理` : "",
+                `${row.lanes.length} 个方向${row.hidden_lanes.length ? ` · ${row.hidden_lanes.length} 已移除` : ""}`,
+              ].filter(Boolean).join(" · ");
+              const dragging = dragRow?.id === row.project_id;
+              /* Rows between the dragged row's old and new slot slide one row
+               * over, so the list reads as a single moving gap. */
+              const shift = !dragRow || dragging
+                ? 0
+                : dragRow.from < dragRow.to
+                  ? index > dragRow.from && index <= dragRow.to ? -ROW_HEIGHT : 0
+                  : dragRow.from > dragRow.to
+                    ? index >= dragRow.to && index < dragRow.from ? ROW_HEIGHT : 0
+                    : 0;
+              return (
+                <div
+                  key={row.project_id}
+                  className={
+                    "relative border-b border-line/60 "
+                    + (dragging
+                      ? "z-30 rounded-md bg-surface-raised shadow-[0_10px_24px_rgb(var(--shadow)/0.18)]"
+                      : "tl-row")
+                  }
+                  style={
+                    dragging
+                      ? { transform: `translateY(${dragRow.dy}px)`, transition: "none" }
+                      : { transform: shift ? `translateY(${shift}px)` : undefined }
+                  }
+                >
+                  <div className="flex" style={{ height: ROW_HEIGHT }}>
+                    <div
+                      data-row-head
+                      className={
+                        "flex flex-none items-center gap-2 border-r border-line pl-2 pr-2 select-none "
+                        + (sortEnabledFor === row.project_id ? "cursor-grab active:cursor-grabbing" : "")
+                      }
+                      style={{ width: HEAD_WIDTH }}
+                      onPointerDown={(event) => startRowDrag(event, row.project_id)}
+                      onContextMenu={(event) => openMenu(event, row.project_id, null)}
+                    >
+                      <button
+                        type="button"
+                        aria-label={open ? "收起方向" : "展开方向"}
+                        disabled={row.lanes.length === 0}
+                        onClick={() =>
+                          setExpanded((current) => {
+                            const next = new Set(current);
+                            if (next.has(row.project_id)) next.delete(row.project_id);
+                            else next.add(row.project_id);
+                            return next;
+                          })
+                        }
+                        className="grid h-6 w-5 flex-none place-items-center rounded text-ink-subtle hover:text-ink disabled:opacity-30"
+                      >
+                        <ChevronDown
+                          size={14}
+                          style={{ transform: open ? "none" : "rotate(-90deg)", transition: "transform var(--dur-base) var(--ease-out)" }}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                        onClick={() => setSubject({ kind: "lanes", projectId: row.project_id })}
+                        title="方向与可见性"
+                      >
+                        <ProjectGlyph icon={row.icon} size={28} className={row.bound_here ? "" : "opacity-60"} />
+                        <span className="min-w-0">
+                          <span className="block truncate text-[13px] font-medium text-ink-strong">{row.name || "未命名"}</span>
+                          <span className="block truncate text-[10.5px] text-ink-muted">{status}</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        title="在新标签页的画布中打开"
+                        aria-label="在新标签页的画布中打开"
+                        className="hidden h-6 w-6 flex-none place-items-center rounded text-ink-subtle hover:text-ink group-hover/row:grid"
+                        onClick={() => onOpenCanvas(row.project_id)}
+                      >
+                        <ExternalLink size={13} />
+                      </button>
+                    </div>
+                    {renderTrack(row.project_id, row, row.icon.hue, ROW_HEIGHT, row.project_id, null, rowEntries, row.name)}
+                  </div>
+
+                  {/* lanes: open and close by animating the block's height */}
+                  <div
+                    className="tl-lanes overflow-hidden"
+                    style={{ height: open ? lanesShown.length * LANE_HEIGHT : 0 }}
+                  >
+                    {lanesShown.map((lane) => (
+                      <div
+                        key={lane.planspace_id}
+                        className="flex border-t border-dashed border-line/50"
+                        style={{ height: LANE_HEIGHT }}
+                      >
+                        <div
+                          data-row-head
+                          className="flex flex-none items-center gap-1.5 border-r border-line pl-9 pr-2 select-none"
+                          style={{ width: HEAD_WIDTH }}
+                          onContextMenu={(event) => openMenu(event, row.project_id, lane.planspace_id)}
+                        >
+                          <span className="truncate text-[11.5px] text-ink-muted" title={lane.title}>{lane.title}</span>
+                          {lane.waiting.length > 0 && <span className="text-[10px] text-state-waiting">⏳{lane.waiting.length}</span>}
+                        </div>
+                        {renderTrack(lane.planspace_id, lane, row.icon.hue, LANE_HEIGHT, row.project_id, lane.planspace_id, entriesFor(row.project_id, lane.planspace_id, true), `${row.name} / ${lane.title}`)}
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* milestones span the whole project block */}
+                  {milestones.map((entry) => {
+                    const left = HEAD_WIDTH + xOf(entry.date!) + dayWidth / 2;
+                    const countdown = dayDiff(today, entry.date!);
+                    return (
+                      <span key={entry.id}>
+                        <span
+                          className="pointer-events-none absolute top-0 z-[1] border-l-[1.5px] border-dashed border-ink/50"
+                          style={{ left, height: blockHeight }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setSubject({ kind: "entry", entryId: entry.id })}
+                          className="absolute top-0 z-[3] max-w-[140px] truncate rounded-r-md bg-ink-strong px-1.5 py-[1px] text-[10px] font-medium text-surface"
+                          style={{ left }}
+                          title={`里程碑 · ${entry.title}`}
+                        >
+                          ⚑ {entry.title}{countdown >= 0 && countdown <= 7 ? ` · D-${countdown}` : ""}
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              );
+            })}
+
+            {/* today line */}
+            {todayVisible && (
+              <span
+                className="pointer-events-none absolute bottom-0 top-[30px] z-[1] w-px bg-brand/70"
+                style={{ left: HEAD_WIDTH + todayX }}
+              />
+            )}
+          </div>
 
           {/* empty / loading */}
           {!loading && snapshot && orderedRows.length === 0 && (
@@ -785,64 +944,54 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
           )}
           {loading && !snapshot && <div className="py-16 text-center text-[12px] text-ink-muted">Loading…</div>}
 
-          {/* free-standing composer (toolbar "新建日程") */}
-          {composer && composer.day === null && (
-            <div className="mx-6 mt-4 max-w-[560px]">
-              <FreeComposer
-                rows={rows}
-                busy={busy}
-                today={today}
-                onCancel={() => setComposer(null)}
-                onSubmit={(fields) => void createEntry(fields)}
-              />
-            </div>
-          )}
-
           {watch && orderedRows.length > 0 && (
             <div className="px-6 pt-3 text-[11px] text-ink-subtle">
-              {watch.auto_ordered ? "按「等我处理 › 临近截止 › 最近活动」排序；拖动行头可手动排序 · " : "拖动行头调整顺序 · "}
-              双击某一天新建（过去侧为批注，未来侧为待办）· 悬停时按 N 新建 · 拖动待办可改截止日
+              左键拖动框选一段时间 · 单击任意一天（空白日也可以）在侧栏查看并新建 · 右键拖动横向平移 ·
+              右键项目行可编辑方向或开启拖动排序
             </div>
           )}
         </div>
       </div>
 
-      {/* undated drawer */}
+      {/* undated drawer. Only this strip steps aside for the panel: the plot
+          above it keeps its width, so opening a detail never reflows the grid. */}
       <div
-        className="absolute bottom-0 left-0 z-30 border-t border-line bg-surface-raised/95 backdrop-blur"
-        style={{ right: sidebarOpen ? 360 : 0 }}
+        className="absolute bottom-0 left-0 z-30 border-t border-line bg-surface-raised/95 backdrop-blur transition-[right] duration-[var(--dur-modal)]"
+        style={{ right: subject ? "min(360px, 100%)" : 0 }}
       >
-        <button
-          type="button"
-          onClick={() => setDrawerOpen((value) => !value)}
-          className="flex w-full items-center gap-2 px-6 py-2 text-left text-[12px] text-ink-muted hover:text-ink"
-        >
-          {drawerOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-          未排期 · {undated.length}
-        </button>
-        {drawerOpen && (
-          <div className="flex max-h-[160px] flex-wrap gap-1.5 overflow-y-auto px-6 pb-3">
-            {undated.length === 0 && <span className="text-[12px] text-ink-subtle">没有未排期的待办。</span>}
-            {undated.map((entry) => {
-              const owner = rows.find((row) => row.project_id === entry.project_id);
-              return (
-                <button
-                  key={entry.id}
-                  type="button"
-                  onClick={() => setSubject({ kind: "entry", entryId: entry.id })}
-                  className="inline-flex max-w-[260px] items-center gap-1.5 truncate rounded-full border border-line bg-surface px-2.5 py-1 text-[12px] text-ink hover:border-line-strong"
-                >
-                  {owner && <ProjectGlyph icon={owner.icon} size={20} />}
-                  <span className="truncate">{entry.title}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
+        <UndatedDrawer
+          entries={undated}
+          rows={rows}
+          onSelect={(entryId) => setSubject({ kind: "entry", entryId })}
+        />
       </div>
 
-      {hover && (
-        <HoverCard hover={hover} />
+      {hoverInfo && <HoverCard info={hoverInfo} />}
+
+      {menu && (
+        <RowMenu
+          menu={menu}
+          row={rows.find((row) => row.project_id === menu.projectId) ?? null}
+          sorting={sortEnabledFor === menu.projectId}
+          busy={busy}
+          onToggleSort={() => {
+            setSortEnabledFor((current) => (current === menu.projectId ? null : menu.projectId));
+            setMenu(null);
+          }}
+          onLanes={() => {
+            setSubject({ kind: "lanes", projectId: menu.projectId });
+            setMenu(null);
+          }}
+          onHideLane={(laneId) => {
+            hideLane(laneId);
+            setMenu(null);
+          }}
+          onUnwatch={() => {
+            unwatch(menu.projectId);
+            setMenu(null);
+          }}
+          onClose={() => setMenu(null)}
+        />
       )}
 
       <TimelinePanel
@@ -851,11 +1000,16 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
         entries={entries}
         busy={busy}
         onClose={() => setSubject(null)}
+        onBack={goBack}
         onSave={saveEntry}
         onDelete={removeEntry}
         onDispatch={dispatchEntry}
-        onOpenNode={onOpenNode}
-        onSelectEntry={(entryId) => setSubject({ kind: "entry", entryId })}
+        onCreate={createEntry}
+        onSelectEntry={(entryId, from) => setSubject({ kind: "entry", entryId, from })}
+        onOpenNode={(projectId, nodeId, from) => setSubject({ kind: "node", projectId, nodeId, from })}
+        onOpenCanvas={onOpenCanvas}
+        onHideLane={hideLane}
+        onShowLane={showLane}
       />
     </div>
   );
@@ -864,20 +1018,155 @@ export function TimelineView({ sessions, activeEntries, onOpenNode, onOpenProjec
 const TOOL =
   "inline-flex h-8 min-w-8 items-center justify-center rounded-[9px] border border-line bg-surface-raised px-2 text-[12.5px] font-medium text-ink-muted transition hover:border-line-strong hover:text-ink disabled:opacity-45";
 
-function fieldsFor(composer: Composer, title: string): EntryFields {
-  const base: EntryFields = {
-    type: composer.type,
-    title,
-    project_id: composer.projectId,
-    planspace_id: composer.planspaceId,
-    date: composer.day,
-  };
-  if (composer.type === "summary") return { ...base, date_end: composer.day };
-  if (composer.type === "todo") return { ...base, todo_state: "open" };
-  return base;
+/* ---- pieces ---- */
+
+function AddProject({
+  unwatched,
+  disabled,
+  onAdd,
+}: {
+  unwatched: SessionInfo[];
+  disabled: boolean;
+  onAdd: (projectId: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="relative">
+      <button type="button" className={TOOL + " gap-1 px-2.5"} onClick={() => setOpen((value) => !value)} disabled={disabled}>
+        <Plus size={14} /> 添加项目
+      </button>
+      {open && (
+        <div className="absolute right-0 top-9 z-50 max-h-[320px] w-[260px] overflow-y-auto rounded-[12px] border border-line bg-surface-raised p-1.5 shadow-[0_12px_32px_rgb(var(--shadow)/0.18)]">
+          {unwatched.length === 0 && <div className="px-2 py-3 text-[12px] text-ink-muted">所有项目都已在时间线上。</div>}
+          {unwatched.map((session) => (
+            <button
+              key={session.id}
+              type="button"
+              onClick={() => {
+                onAdd(session.id);
+                setOpen(false);
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] text-ink hover:bg-surface-sunken"
+            >
+              <ProjectGlyph icon={session.icon} size={20} />
+              <span className="truncate">{session.name?.trim() || "未命名"}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
-/* ---- pieces ---- */
+function UndatedDrawer({
+  entries,
+  onSelect,
+  rows,
+}: {
+  entries: ScheduleEntry[];
+  onSelect: (entryId: string) => void;
+  rows: ProjectRow[];
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        className="flex w-full items-center gap-2 px-6 py-2 text-left text-[12px] text-ink-muted hover:text-ink"
+      >
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        未排期 · {entries.length}
+      </button>
+      {open && (
+        <div className="flex max-h-[160px] flex-wrap gap-1.5 overflow-y-auto px-6 pb-3">
+          {entries.length === 0 && <span className="text-[12px] text-ink-subtle">没有未排期的待办。</span>}
+          {entries.map((entry) => {
+            const owner = rows.find((row) => row.project_id === entry.project_id);
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                onClick={() => onSelect(entry.id)}
+                className="inline-flex max-w-[260px] items-center gap-1.5 truncate rounded-full border border-line bg-surface px-2.5 py-1 text-[12px] text-ink hover:border-line-strong"
+              >
+                {owner && <ProjectGlyph icon={owner.icon} size={20} />}
+                <span className="truncate">{entry.title}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
+}
+
+function RowMenu({
+  menu,
+  row,
+  sorting,
+  busy,
+  onToggleSort,
+  onLanes,
+  onHideLane,
+  onUnwatch,
+  onClose,
+}: {
+  menu: Menu;
+  row: ProjectRow | null;
+  sorting: boolean;
+  busy: boolean;
+  onToggleSort: () => void;
+  onLanes: () => void;
+  onHideLane: (laneId: string) => void;
+  onUnwatch: () => void;
+  onClose: () => void;
+}) {
+  const item =
+    "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-surface-sunken disabled:opacity-45";
+  const lane = menu.planspaceId
+    ? row?.lanes.find((entry) => entry.planspace_id === menu.planspaceId)
+    : null;
+  return (
+    <>
+      <div
+        className="fixed inset-0 z-[60]"
+        onPointerDown={onClose}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          onClose();
+        }}
+      />
+      <div
+        role="menu"
+        className="fixed z-[61] w-[200px] rounded-[11px] border border-line bg-surface-raised p-1.5 text-[12.5px] shadow-[0_14px_34px_rgb(var(--shadow)/0.22)]"
+        style={{
+          left: Math.min(menu.x, window.innerWidth - 212),
+          top: Math.min(menu.y, window.innerHeight - 190),
+        }}
+      >
+        <div className="truncate px-2 py-1 text-[11px] text-ink-subtle">{row?.name || "未命名"}</div>
+        {lane ? (
+          <button type="button" className={item} disabled={busy} onClick={() => onHideLane(lane.planspace_id)}>
+            从时间线移除「{lane.title}」
+          </button>
+        ) : (
+          <>
+            <button type="button" className={item} disabled={busy} onClick={onToggleSort}>
+              {sorting ? "结束拖动排序" : "开启拖动排序"}
+            </button>
+            <button type="button" className={item} onClick={onLanes}>
+              <Settings2 size={13} /> 编辑方向…
+            </button>
+            <button type="button" className={item} disabled={busy} onClick={onUnwatch}>
+              <Star size={13} /> 从时间线移除项目
+            </button>
+          </>
+        )}
+      </div>
+    </>
+  );
+}
 
 function TodoPill({
   entry,
@@ -961,7 +1250,7 @@ function TodoPill({
           onSelect();
         }
       }}
-      onKeyDown={(event: ReactKeyboardEvent) => {
+      onKeyDown={(event) => {
         if (event.key === "Enter") onSelect();
       }}
     >
@@ -980,159 +1269,29 @@ function TodoPill({
       >
         {done && <span className="text-[8px] leading-none">✓</span>}
       </button>
-      {entry.dispatched_node_ids.length > 0 && <Link2 size={10} className="flex-none opacity-70" />}
+      {entry.dispatched_node_ids.length > 0 && (
+        <svg viewBox="0 0 24 24" width={10} height={10} className="flex-none opacity-70" fill="none" stroke="currentColor" strokeWidth={2} aria-hidden="true">
+          <path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7" />
+          <path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7" />
+        </svg>
+      )}
       <span className="truncate">{entry.title}</span>
       {overdueDays > 0 && <span className="flex-none text-[10px] font-medium">逾期{overdueDays}天</span>}
     </div>
   );
 }
 
-function InlineComposer({
-  composer,
-  left,
-  busy,
-  onType,
-  onCancel,
-  onSubmit,
-}: {
-  composer: Composer;
-  left: number;
-  busy: boolean;
-  onType: (type: EntryType) => void;
-  onCancel: () => void;
-  onSubmit: (title: string) => void;
-}) {
-  const [title, setTitle] = useState("");
+function HoverCard({ info }: { info: { day: string; label: string; cell: DayCell } }) {
+  const cell = info.cell;
   return (
-    <div
-      className="absolute top-1/2 z-[5] flex w-[280px] -translate-y-1/2 items-center gap-1 rounded-[10px] border border-brand bg-surface-raised p-1 shadow-[0_8px_24px_rgb(var(--shadow)/0.18)]"
-      style={{ left: Math.max(left, 0) }}
-      onPointerDown={(event) => event.stopPropagation()}
-    >
-      <select
-        value={composer.type}
-        onChange={(event) => onType(event.target.value as EntryType)}
-        className="h-7 flex-none rounded-md border-0 bg-surface-sunken px-1 text-[11.5px] text-ink outline-none"
-        aria-label="类型"
-      >
-        {(["note", "todo", "milestone", "summary"] as EntryType[]).map((type) => (
-          <option key={type} value={type}>{ENTRY_LABEL[type]}</option>
-        ))}
-      </select>
-      <input
-        autoFocus
-        value={title}
-        maxLength={200}
-        placeholder={`${formatDay(composer.day!)} · 回车保存`}
-        onChange={(event) => setTitle(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && title.trim() && !busy) onSubmit(title.trim());
-          if (event.key === "Escape") onCancel();
-        }}
-        className="h-7 min-w-0 flex-1 bg-transparent px-1 text-[12.5px] text-ink-strong outline-none placeholder:text-ink-subtle"
-      />
-      <button type="button" onClick={onCancel} aria-label="取消" className="grid h-6 w-6 flex-none place-items-center rounded text-ink-subtle hover:text-ink">
-        <X size={13} />
-      </button>
-    </div>
-  );
-}
-
-function FreeComposer({
-  rows,
-  busy,
-  today,
-  onCancel,
-  onSubmit,
-}: {
-  rows: ProjectRow[];
-  busy: boolean;
-  today: string;
-  onCancel: () => void;
-  onSubmit: (fields: EntryFields) => void;
-}) {
-  const [type, setType] = useState<EntryType>("todo");
-  const [title, setTitle] = useState("");
-  const [projectId, setProjectId] = useState<string>(rows[0]?.project_id ?? "");
-  const [date, setDate] = useState<string>("");
-  const needsDate = type !== "todo";
-  const submit = () => {
-    const day = date || (needsDate ? today : null);
-    const fields: EntryFields = {
-      type,
-      title: title.trim(),
-      project_id: projectId || null,
-      date: day,
-    };
-    if (type === "summary") fields.date_end = day;
-    if (type === "todo") fields.todo_state = "open";
-    onSubmit(fields);
-  };
-  const input = "h-8 rounded-[8px] border border-line bg-surface-sunken px-2 text-[12.5px] text-ink-strong outline-none focus:border-brand";
-  return (
-    <div className="rounded-[12px] border border-line bg-surface-raised p-3 shadow-card">
-      <div className="mb-2 flex flex-wrap gap-2">
-        <select value={type} onChange={(event) => setType(event.target.value as EntryType)} className={input}>
-          {(["todo", "note", "milestone", "summary"] as EntryType[]).map((value) => (
-            <option key={value} value={value}>{ENTRY_LABEL[value]}</option>
-          ))}
-        </select>
-        <select value={projectId} onChange={(event) => setProjectId(event.target.value)} className={input + " min-w-0 flex-1"}>
-          {rows.map((row) => (
-            <option key={row.project_id} value={row.project_id}>{row.name || "未命名"}</option>
-          ))}
-          <option value="">全局（不属于任何项目）</option>
-        </select>
-        <input type="date" value={date} onChange={(event) => setDate(event.target.value)} className={input} aria-label="日期" />
-      </div>
-      <input
-        autoFocus
-        value={title}
-        maxLength={200}
-        placeholder={type === "todo" && !date ? "标题（不填日期则进入「未排期」）" : "标题"}
-        onChange={(event) => setTitle(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && title.trim() && !busy) submit();
-          if (event.key === "Escape") onCancel();
-        }}
-        className={input + " w-full"}
-      />
-      <div className="mt-2 flex gap-2">
-        <button
-          type="button"
-          disabled={busy || !title.trim()}
-          onClick={submit}
-          className="inline-flex h-8 items-center rounded-[8px] bg-brand px-3 text-[12.5px] font-medium text-white disabled:opacity-50"
-        >
-          保存
-        </button>
-        <button type="button" onClick={onCancel} className="inline-flex h-8 items-center rounded-[8px] border border-line px-3 text-[12.5px] text-ink-muted">
-          取消
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function HoverCard({ hover }: { hover: { x: number; y: number; row: RowActivity; name: string; day: string } }) {
-  const cell = hover.row.days[hover.day];
-  if (!cell) return null;
-  const left = Math.min(Math.max(hover.x - 140, 8), window.innerWidth - 288);
-  return (
-    <div
-      className="pointer-events-none fixed z-[70] w-[280px] rounded-[10px] border border-line bg-surface-raised p-2.5 text-[12px] shadow-[0_10px_30px_rgb(var(--shadow)/0.18)]"
-      style={{ left, top: hover.y + 6 }}
-    >
+    <div className="pointer-events-none absolute bottom-12 left-4 z-[5] max-w-[320px] rounded-[10px] border border-line bg-surface-raised p-2.5 text-[12px] shadow-[0_10px_30px_rgb(var(--shadow)/0.18)]">
       <div className="mb-1 font-medium text-ink-strong">
-        {formatDay(hover.day, true)} · {hover.name}
+        {formatDay(info.day, true)} · {info.label}
       </div>
-      <div className="mb-1.5 text-ink-muted">
-        完成 {cell.done} 步{cell.errors ? ` · ${cell.errors} 个出错` : ""}
-        {cell.artifacts ? ` · ${cell.artifacts} 个产出${cell.artifact_names[0] ? `：${cell.artifact_names[0]}` : ""}` : ""}
-      </div>
-      {cell.samples.map((sample) => (
+      <div className="mb-1.5 text-ink-muted">完成 {cell.done} 步</div>
+      {cell.samples.slice(0, 4).map((sample) => (
         <div key={sample.node_id} className="truncate text-ink">
-          <span className={sample.state === "error" ? "text-state-error" : "text-ink-subtle"}>{sample.state === "error" ? "✕ " : "· "}</span>
+          <span className="text-ink-subtle">· </span>
           {sample.label || "（无摘要）"}
         </div>
       ))}

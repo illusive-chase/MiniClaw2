@@ -100,8 +100,10 @@ type Props = {
   selfHost: HostEntry | null;
   onOpenSyncCenter: () => void;
   onHostChanged: () => void;
-  /** Jump into a project's canvas with one node selected (timeline drill-down). */
-  onOpenNode: (projectId: string, nodeId: string) => void;
+  /** Opens a project's canvas in its own tab, optionally focused on a node.
+   * The timeline never navigates in place: a look at the graph must not tear
+   * the timeline down. */
+  onOpenCanvas: (projectId: string, nodeId?: string | null) => void;
 };
 
 type Selection = { kind: "project"; id: string } | { kind: "folder"; id: string };
@@ -178,7 +180,7 @@ export function ProjectsHome({
   selfHost,
   onOpenSyncCenter,
   onHostChanged,
-  onOpenNode,
+  onOpenCanvas,
 }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<HomeView>(() => readHomeView());
@@ -949,8 +951,7 @@ export function ProjectsHome({
           <TimelineView
             sessions={all}
             activeEntries={activeEntries}
-            onOpenNode={onOpenNode}
-            onOpenProject={openProject}
+            onOpenCanvas={onOpenCanvas}
             onError={setError}
             onToast={say}
           />

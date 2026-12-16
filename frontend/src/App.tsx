@@ -126,6 +126,7 @@ import { DiffViewerOverlay, type DiffArtifact } from "./components/DiffViewer";
 import { TextZoomProvider } from "./components/TextZoom";
 import { writeClipboard } from "./clipboard";
 import { codeRouteUrl, codeWindowName } from "./codeRoute";
+import { canvasRouteUrl, openCanvasTab, type CanvasRoute } from "./canvasRoute";
 import type {
   ActiveNodeEntry,
   ArtifactExtension,
@@ -280,7 +281,7 @@ class StorageBlocked extends Error {
   }
 }
 
-export function App() {
+export function App({ deepLink = null }: { deepLink?: CanvasRoute | null } = {}) {
   const [route, setRoute] = useState<Route>("landing");
   const [landingSessions, setLandingSessions] = useState<SessionInfo[] | null>(null);
 
@@ -596,6 +597,9 @@ export function App() {
   const [revealPending, setRevealPending] = useState(false);
   /* Shown when the browser blocks the reading tab, like the Markdown link fallback. */
   const [codeReaderFallback, setCodeReaderFallback] = useState<string | null>(null);
+  /* The canvas tab a jump tried to open, kept as a link when the browser
+   * blocked it. A blocked popup has no error of its own to report. */
+  const [canvasTabFallback, setCanvasTabFallback] = useState<string | null>(null);
   const [nodePositionTarget, setNodePositionTarget] =
     useState<CanvasNodePositionTarget | null>(null);
 
@@ -992,6 +996,30 @@ export function App() {
     [openProject, revealJumpTarget],
   );
   jumpToActiveNodeRef.current = jumpToActiveNode;
+
+  /* A canvas tab opened from the timeline carries its project — and the node
+   * to reveal — in the URL. The open runs once, through `openProject`, and the
+   * node is selected by the pendingJump effect below once that project's nodes
+   * have loaded; selecting now would target an id `nodes` does not hold yet. */
+  const deepLinkApplied = useRef(false);
+  useEffect(() => {
+    if (!deepLink || deepLinkApplied.current) {
+      return;
+    }
+    deepLinkApplied.current = true;
+    const requestId = ++openProjectRequestRef.current;
+    setPendingJump(deepLink.nodeId ? { sessionId: deepLink.sessionId, nodeId: deepLink.nodeId } : null);
+    void (async () => {
+      try {
+        const target = await getSession(deepLink.sessionId);
+        if (requestId !== openProjectRequestRef.current) return;
+        await openProject(target);
+      } catch (err) {
+        console.warn("jump to project failed:", err);
+        if (requestId === openProjectRequestRef.current) setPendingJump(null);
+      }
+    })();
+  }, [deepLink, openProject]);
 
   useEffect(() => {
     if (!pendingJump) return;
@@ -3332,10 +3360,38 @@ export function App() {
           selfHost={selfHost}
           onOpenSyncCenter={() => setSyncCenterOpen(true)}
           onHostChanged={() => setHostsVersion((value) => value + 1)}
-          onOpenNode={(projectId, nodeId) => jumpToActiveNode({ project_id: projectId, node_id: nodeId })}
+          onOpenCanvas={(projectId, nodeId) => {
+            /* The timeline never navigates in place: a look at the graph opens
+             * its own tab so the timeline is still there when it closes. A
+             * blocked popup carries no error, so the URL is offered as a link
+             * instead of silently doing nothing. */
+            const opened = openCanvasTab(projectId, nodeId);
+            setCanvasTabFallback(opened ? null : canvasRouteUrl(projectId, nodeId));
+          }}
           />
         </div>
         {syncOverlays}
+        {canvasTabFallback && (
+          <div className="fixed bottom-5 left-1/2 z-[70] -translate-x-1/2 rounded-[10px] border border-line bg-surface-raised px-3.5 py-2 text-[12.5px] text-ink shadow-modal">
+            浏览器拦截了新标签页，
+            <a
+              href={canvasTabFallback}
+              target="_blank"
+              rel="noreferrer"
+              onClick={() => setCanvasTabFallback(null)}
+              className="ml-1 font-medium text-brand hover:underline"
+            >
+              点这里打开画布
+            </a>
+            <button
+              type="button"
+              onClick={() => setCanvasTabFallback(null)}
+              className="ml-3 text-ink-subtle hover:text-ink"
+            >
+              关闭
+            </button>
+          </div>
+        )}
         <NewProjectModal
           open={newProjectModalOpen}
           modelPresets={modelPresets}

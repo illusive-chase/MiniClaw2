@@ -1,21 +1,15 @@
 {
   "family": "miniclaw2-store",
   "protocol": 1,
-  "target": 26,
-  "minimum": 23,
+  "target": 27,
+  "minimum": 24,
   "contracts": {
-    "23": "e3f70ebfa4edf1be26e77c3633028a23d413e2d9444c136a2de1313d815d2d12",
     "24": "fad3d98d3ed7dff3dd0fba6c7413b0908f1ebca2c6b25f2c3d7f9912d4e7be8e",
     "25": "663d51462e554cb80c72d5fd472900fc14c5e2cee323cfdfc66fd690258cd701",
-    "26": "7639ec4450c67a664f5d6abba3b96cde2ede9a1bc57896b5a7843d228a2600f2"
+    "26": "7639ec4450c67a664f5d6abba3b96cde2ede9a1bc57896b5a7843d228a2600f2",
+    "27": "1ab7054be7aa8b695dc0a9b94d1fec0008dea444fc5ce76bd072a629a01db96e"
   },
   "steps": [
-    {
-      "source": 23,
-      "target": 24,
-      "module": "v0024_tclaude_provider",
-      "sha256": "664483f794d451c648bdb9d67edf0d13003f18abaa97c09f7718489fa602e23e"
-    },
     {
       "source": 24,
       "target": 25,
@@ -27,6 +21,12 @@
       "target": 26,
       "module": "v0026_timeline_schedule",
       "sha256": "42688378d8970d649fcdf86250764761f52d2ad02e0d7b7b6c69e6fd2e5170f7"
+    },
+    {
+      "source": 26,
+      "target": 27,
+      "module": "v0027_timeline_hidden_lanes",
+      "sha256": "761dba6cfd2af4286f59124e240e5dabf5036c4181ce752f2506dc2e82f94e41"
     }
   ]
 }

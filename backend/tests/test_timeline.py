@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from miniclaw2.app import create_app
-from miniclaw2.domain import Category, Node, NodeState, Project
+from miniclaw2.domain import Category, Node, NodeKind, NodeState, Project
 from miniclaw2.migrations.inventory import scope_for
 from miniclaw2.migrations.transaction import atomic_json
 from miniclaw2.migrations.validation import read_object
@@ -181,7 +181,9 @@ def test_snapshot_derives_days_lanes_and_waiting(registry: ProjectRegistry, tmp_
     project = _project(registry, tmp_path, "alpha")
     lane = registry.create_blank_planspace(project.id, title="存储", seed="seed", mode="manual").node.planspace_id
     stamp = time.mktime(time.strptime("2026-12-10 12:00", "%Y-%m-%d %H:%M"))
-    _finished(registry, project, lane, NodeState.DONE, stamp)
+    done = _finished(registry, project, lane, NodeState.DONE, stamp)
+    # A failed step is not drawn: the timeline reports what got done, not
+    # every stumble along the way.
     _finished(registry, project, lane, NodeState.ERROR, stamp + 60)
     _finished(registry, project, None, NodeState.DONE, stamp - 86400 * 40)
     registry.store.create_node(Node(
@@ -193,12 +195,56 @@ def test_snapshot_derives_days_lanes_and_waiting(registry: ProjectRegistry, tmp_
     assert snapshot["watch"]["projects"] == [project.id]
     row = snapshot["rows"][0]
     assert row["days"]["2026-12-10"]["done"] == 1
-    assert row["days"]["2026-12-10"]["errors"] == 1
+    assert [sample["node_id"] for sample in row["days"]["2026-12-10"]["samples"]] == [done.id]
+    assert "errors" not in row["days"]["2026-12-10"]
+    assert "artifacts" not in row["days"]["2026-12-10"]
     assert len(row["days"]) == 1
     assert row["waiting"][0]["label"] == "approve"
     lane_row = next(item for item in row["lanes"] if item["planspace_id"] == lane)
     assert lane_row["title"] == "存储"
     assert lane_row["days"]["2026-12-10"]["done"] == 1
+
+
+def test_snapshot_ignores_git_ops(registry: ProjectRegistry, tmp_path: Path) -> None:
+    """`kind="op"` records are Git bookkeeping, not work on the timeline."""
+    project = _project(registry, tmp_path, "ops")
+    stamp = time.mktime(time.strptime("2026-12-10 12:00", "%Y-%m-%d %H:%M"))
+    registry.store.create_node(Node(
+        project_id=project.id, kind=NodeKind.OP, op_kind="pull", state=NodeState.DONE,
+        prompt="", summary="rebased to deadbeef", finished_at=stamp, started_at=stamp - 5,
+    ))
+    offset = time.localtime(stamp).tm_gmtoff // -60
+    snapshot = registry.timeline_snapshot(start="2026-12-01", end="2026-12-16", tz_offset_minutes=offset)
+    row = snapshot["rows"][0]
+    assert row["days"] == {}
+    assert row["last_activity_at"] is None
+
+
+def test_hidden_lanes_leave_the_rows_but_stay_restorable(registry: ProjectRegistry, tmp_path: Path) -> None:
+    project = _project(registry, tmp_path, "lanes")
+    kept = registry.create_blank_planspace(project.id, title="保留", seed="s1", mode="manual").node.planspace_id
+    hidden = registry.create_blank_planspace(project.id, title="隐藏", seed="s2", mode="manual").node.planspace_id
+    watch = registry.timeline_watch()
+    registry.replace_timeline_watch(
+        TimelineWatch(projects=watch.projects, auto_ordered=False, hidden_lanes=[hidden]),
+        base_revision=watch.revision(),
+    )
+    snapshot = registry.timeline_snapshot(start="2026-12-01", end="2026-12-16", tz_offset_minutes=0)
+    row = snapshot["rows"][0]
+    assert [lane["planspace_id"] for lane in row["lanes"]] == [kept]
+    assert [lane["planspace_id"] for lane in row["hidden_lanes"]] == [hidden]
+    assert row["hidden_lanes"][0]["title"] == "隐藏"
+    assert snapshot["watch"]["hidden_lanes"] == [hidden]
+
+    # Restoring it puts the lane back.
+    fresh = registry.timeline_watch()
+    registry.replace_timeline_watch(
+        TimelineWatch(projects=fresh.projects, auto_ordered=False, hidden_lanes=[]),
+        base_revision=fresh.revision(),
+    )
+    restored = registry.timeline_snapshot(start="2026-12-01", end="2026-12-16", tz_offset_minutes=0)
+    assert {lane["planspace_id"] for lane in restored["rows"][0]["lanes"]} == {kept, hidden}
+    assert restored["rows"][0]["hidden_lanes"] == []
 
 
 def test_schedule_crud_dispatch_and_derived_state(registry: ProjectRegistry, tmp_path: Path) -> None:

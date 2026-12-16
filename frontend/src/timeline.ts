@@ -41,13 +41,11 @@ export type DaySample = {
   planspace_id: string | null;
 };
 
+/** Finished steps of one day. Failures and artifacts are deliberately absent:
+ * the timeline reports what got done, and the day panel lists every step. */
 export type DayCell = {
   done: number;
-  errors: number;
-  artifacts: number;
   samples: DaySample[];
-  artifact_names: string[];
-  error_node_ids: string[];
 };
 
 export type WaitingStep = {
@@ -66,12 +64,16 @@ export type RowActivity = {
 
 export type LaneRow = RowActivity & { planspace_id: string; title: string };
 
+/** A direction the user took off the timeline; still restorable in one click. */
+export type HiddenLane = { planspace_id: string; title: string };
+
 export type ProjectRow = RowActivity & {
   project_id: string;
   name: string;
   icon: ProjectIcon;
   bound_here: boolean;
   lanes: LaneRow[];
+  hidden_lanes: HiddenLane[];
 };
 
 export type TimelineWatch = {
@@ -79,6 +81,7 @@ export type TimelineWatch = {
   revision: string;
   projects: string[];
   auto_ordered: boolean;
+  hidden_lanes: string[];
 };
 
 export type TimelineSnapshot = {
@@ -119,11 +122,17 @@ export async function putTimelineWatch(
   projects: string[],
   autoOrdered: boolean,
   baseRevision: string,
+  hiddenLanes: string[] = [],
 ): Promise<TimelineWatch> {
   return json("putTimelineWatch", await fetch("/timeline/watch", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ projects, auto_ordered: autoOrdered, base_revision: baseRevision }),
+    body: JSON.stringify({
+      projects,
+      auto_ordered: autoOrdered,
+      base_revision: baseRevision,
+      hidden_lanes: hiddenLanes,
+    }),
   }));
 }
 
@@ -266,11 +275,66 @@ export const ENTRY_LABEL: Record<EntryType, string> = {
 /* ---- per-device view state ---- */
 
 export type HomeView = "grid" | "timeline";
-export type TimelineSpan = "2w" | "month" | "quarter";
+
+/** The named stops of the zoom slider. `days` is the whole visible window;
+ * the split is always past-heavy (see `windowShape`). */
+export type TimelineScale = "week" | "biweek" | "month" | "quarter";
+
+export const SCALE_WINDOW: Record<TimelineScale, number> = {
+  week: 9,
+  biweek: 21,
+  month: 32,
+  quarter: 91,
+};
+
+export const SCALE_LABEL: Record<TimelineScale, string> = {
+  week: "周",
+  biweek: "双周",
+  month: "月",
+  quarter: "季",
+};
+
+export const SCALE_ORDER: TimelineScale[] = ["week", "biweek", "month", "quarter"];
+
+export const MIN_WINDOW = 7;
+export const MAX_WINDOW = 140;
+/** A dragged window this close to a named stop settles onto it. */
+export const SNAP_WINDOW = 2;
 
 const VIEW_KEY = "miniclaw2.home-view.v1";
-const SPAN_KEY = "miniclaw2.timeline-span.v1";
+const WINDOW_KEY = "miniclaw2.timeline-window.v1";
 const EXPANDED_KEY = "miniclaw2.timeline-expanded.v1";
+
+/** Visible days split past/future. Two thirds of the window is history: the
+ * question the timeline answers is mostly "what happened". */
+export function windowShape(days: number): { past: number; future: number } {
+  const total = Math.max(MIN_WINDOW, Math.min(MAX_WINDOW, Math.round(days)));
+  const past = Math.round(total * 0.65);
+  return { past, future: total - past };
+}
+
+/** The named stop a free-dragged window has settled on, if any. */
+export function scaleOf(days: number): TimelineScale | null {
+  for (const scale of SCALE_ORDER) {
+    if (Math.abs(SCALE_WINDOW[scale] - days) <= SNAP_WINDOW) return scale;
+  }
+  return null;
+}
+
+/** On release, a free-dragged window settles onto the nearest named stop when
+ * it is within `SNAP_WINDOW` days; otherwise it keeps its free value. */
+export function snapWindow(days: number): number {
+  let best = Math.max(MIN_WINDOW, Math.min(MAX_WINDOW, Math.round(days)));
+  let distance = SNAP_WINDOW + 1;
+  for (const scale of SCALE_ORDER) {
+    const gap = Math.abs(SCALE_WINDOW[scale] - days);
+    if (gap <= SNAP_WINDOW && gap < distance) {
+      distance = gap;
+      best = SCALE_WINDOW[scale];
+    }
+  }
+  return best;
+}
 
 function readLocal(key: string): string | null {
   try {
@@ -296,13 +360,15 @@ export function writeHomeView(view: HomeView): void {
   writeLocal(VIEW_KEY, view);
 }
 
-export function readSpan(): TimelineSpan {
-  const value = readLocal(SPAN_KEY);
-  return value === "month" || value === "quarter" ? value : "2w";
+/** The saved window in days, clamped into the slider's range. */
+export function readWindow(): number {
+  const raw = Number(readLocal(WINDOW_KEY));
+  if (!Number.isFinite(raw) || raw <= 0) return SCALE_WINDOW.biweek;
+  return Math.max(MIN_WINDOW, Math.min(MAX_WINDOW, Math.round(raw)));
 }
 
-export function writeSpan(span: TimelineSpan): void {
-  writeLocal(SPAN_KEY, span);
+export function writeWindow(days: number): void {
+  writeLocal(WINDOW_KEY, String(days));
 }
 
 export function readExpanded(): string[] {
@@ -318,9 +384,14 @@ export function writeExpanded(ids: string[]): void {
   writeLocal(EXPANDED_KEY, JSON.stringify(ids));
 }
 
-/** Visible days for a span: past share ≈ 65%, the rest is future. */
-export const SPAN_DAYS: Record<TimelineSpan, { past: number; future: number; label: string }> = {
-  "2w": { past: 13, future: 7, label: "2 周" },
-  month: { past: 20, future: 11, label: "月" },
-  quarter: { past: 59, future: 31, label: "季" },
-};
+/** Slider position (0…1) ↔ window days, geometric so each drag step changes
+ * the scale by a constant ratio rather than a constant day count. */
+export function windowToSlider(days: number): number {
+  const clamped = Math.max(MIN_WINDOW, Math.min(MAX_WINDOW, days));
+  return Math.log(clamped / MIN_WINDOW) / Math.log(MAX_WINDOW / MIN_WINDOW);
+}
+
+export function sliderToWindow(position: number): number {
+  const t = Math.max(0, Math.min(1, position));
+  return Math.round(MIN_WINDOW * Math.pow(MAX_WINDOW / MIN_WINDOW, t));
+}

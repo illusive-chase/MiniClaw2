@@ -1367,6 +1367,7 @@ class ProjectRegistry:
         """
         first, last = day_range(start, end)
         watch = self.timeline_watch()
+        hidden = set(watch.hidden_lanes)
         root = self.store.root
         context_root = contextspace_root(root)
         self._timeline_index.retain_projects({rt.project.id for rt in self._runtimes.values()})
@@ -1403,6 +1404,7 @@ class ProjectRegistry:
                     tz_offset_minutes=tz_offset_minutes,
                 )
             lanes: list[dict[str, Any]] = []
+            hidden_lanes: list[dict[str, Any]] = []
             for lane_id in lane_ids:
                 if lane_id in archived_lanes:
                     continue
@@ -1410,6 +1412,14 @@ class ProjectRegistry:
                     title = planspace_display_title(context_root, lane_id)
                 except Exception:  # noqa: BLE001
                     title = None
+                if lane_id in hidden:
+                    # Kept out of the rows but named here, so restoring it is
+                    # one click and its entries never look deleted.
+                    hidden_lanes.append({
+                        "planspace_id": lane_id,
+                        "title": title or lane_id.rsplit(".", 1)[-1],
+                    })
+                    continue
                 lanes.append({
                     "planspace_id": lane_id,
                     "title": title or lane_id.rsplit(".", 1)[-1],
@@ -1422,6 +1432,7 @@ class ProjectRegistry:
                 "bound_here": self.is_native_project(project),
                 **_row_payload(activity.get("")),
                 "lanes": lanes,
+                "hidden_lanes": hidden_lanes,
             })
 
         entries: list[dict[str, Any]] = []
@@ -1450,6 +1461,7 @@ class ProjectRegistry:
                 "revision": watch.revision(),
                 "projects": watch.projects,
                 "auto_ordered": watch.auto_ordered,
+                "hidden_lanes": watch.hidden_lanes,
             },
             "range": {"start": first, "end": last},
             "rows": rows,
@@ -4281,11 +4293,7 @@ def _row_payload(activity: RowActivity | None) -> dict[str, Any]:
         "days": {
             day: {
                 "done": cell.done,
-                "errors": cell.errors,
-                "artifacts": cell.artifacts,
                 "samples": cell.samples,
-                "artifact_names": cell.artifact_names,
-                "error_node_ids": cell.error_node_ids,
             }
             for day, cell in activity.days.items()
         },
