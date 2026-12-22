@@ -64,11 +64,15 @@ import type {
 } from "./types";
 import type { TemplateRewritePayload } from "./templateEditor";
 import type { DiffArtifact } from "./components/DiffViewer";
-import type {
-  MeetingGateInfo,
-  MeetingModelCatalog,
-  MeetingSpeechModel,
-  MeetingTokenResponse,
+import {
+  parseMeetingHistoryDetail,
+  parseMeetingHistoryList,
+  type MeetingGateInfo,
+  type MeetingHistoryDetail,
+  type MeetingHistorySummary,
+  type MeetingModelCatalog,
+  type MeetingSpeechModel,
+  type MeetingTokenResponse,
 } from "./meeting";
 import { toNodeInfo } from "./nodeProjection";
 
@@ -1897,4 +1901,31 @@ export async function listMeetingGates(
   const res = await fetch(`/sessions/${encodeURIComponent(sessionId)}/meeting/gates`);
   if (!res.ok) throw new ApiError("listMeetingGates", res.status, await readErrorDetail(res));
   return res.json();
+}
+
+export async function listMeetingHistory(): Promise<MeetingHistorySummary[]> {
+  const res = await fetch("/meeting/history");
+  if (!res.ok) {
+    throw new ApiError("listMeetingHistory", res.status, await readErrorDetail(res));
+  }
+  return parseMeetingHistoryList(await res.json());
+}
+
+export async function getMeetingHistory(meetingId: string): Promise<MeetingHistoryDetail> {
+  const res = await fetch(`/meeting/history/${encodeURIComponent(meetingId)}`);
+  if (!res.ok) {
+    throw new ApiError("getMeetingHistory", res.status, await readErrorDetail(res));
+  }
+  const detail = parseMeetingHistoryDetail(await res.json());
+  if (!detail) throw new ApiError("getMeetingHistory", 500, "invalid meeting history");
+  return detail;
+}
+
+export async function deleteMeetingHistory(meetingId: string): Promise<void> {
+  const res = await fetch(`/meeting/history/${encodeURIComponent(meetingId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok && res.status !== 404) {
+    throw new ApiError("deleteMeetingHistory", res.status, await readErrorDetail(res));
+  }
 }

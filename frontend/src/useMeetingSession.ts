@@ -1,6 +1,11 @@
 /**
  * Meeting session WebSocket client: token bootstrap, live transcript state,
- * push-to-talk PCM16 capture, on-device playback of `say` / voice_out frames.
+ * push-to-talk PCM16 capture, and reply playback.
+ *
+ * Each reply has exactly one playback path: the server streams voice_out
+ * PCM frames when server TTS produced audio, and sends `say` (voiced here
+ * with the browser's speech synthesis) only when it did not. The local
+ * "speak replies" toggle mutes both.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -162,7 +167,7 @@ export function useMeetingSession() {
   }, []);
 
   const playVoiceOut = useCallback((payload: Uint8Array) => {
-    if (!payload.byteLength) return;
+    if (!speakRef.current || !payload.byteLength) return;
     try {
       const Ctor: typeof AudioContext =
         window.AudioContext ??
@@ -253,6 +258,8 @@ export function useMeetingSession() {
     setState({ ...createInitialMeetingState(), phase: "connecting" });
     try {
       const token = await createMeetingToken();
+      /* Known before session.created so saved recordings resolve at once. */
+      setState((prev) => ({ ...prev, meetingId: token.meeting_id }));
       if (token.speech?.models?.length) setSpeechModels(token.speech.models);
       if (token.speech?.stt) setDefaultStt(token.speech.stt);
       if (token.models?.providers?.length) setModelCatalog(token.models);
@@ -262,13 +269,13 @@ export function useMeetingSession() {
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
       ws.onopen = () => {
+        /* A non-default STT rides on session.create so the server prepares
+           only the selected speech model, never the default one first. */
         ws.send(encodeClientFrame("session.create", {
           client: "miniclaw2-web",
           capabilities: ["voice.out", "text"],
+          ...(stt && stt !== token.speech?.stt ? { stt } : {}),
         }));
-        if (stt && stt !== token.speech?.stt) {
-          ws.send(encodeClientFrame("meeting.config_update", { stt }));
-        }
       };
       ws.onmessage = (message) => {
         if (typeof message.data === "string") {
@@ -432,12 +439,13 @@ export function useMeetingSession() {
 
   const setSpeak = useCallback((enabled: boolean) => {
     setSpeakReplies(enabled);
+    if (!enabled) stopPlayback();
     try {
       window.localStorage.setItem("miniclaw.meeting.speak", enabled ? "on" : "off");
     } catch {
       /* localStorage unavailable */
     }
-  }, []);
+  }, [stopPlayback]);
 
   return {
     state,

@@ -159,8 +159,9 @@ class TextModalityTests(unittest.TestCase):
                 {t["data"]["record_id"] for t in agent_events},
                 {finals[0]["data"]["record_id"]},
             )
-            self.assertEqual(collector.of_type("say")[0]["data"]["text"],
-                             "你好，有什么可以帮你？")
+            # Server TTS produced audio, so the reply has a single playback
+            # path (voice_out) and no `say` asks the client to speak it too.
+            self.assertEqual(collector.of_type("say"), [])
             records = conn.records.list()
             self.assertEqual([r.role for r in records], ["user", "agent"])
             self.assertEqual(records[1].text, "你好，有什么可以帮你？")
@@ -202,6 +203,26 @@ class TextModalityTests(unittest.TestCase):
         run(scenario())
 
 
+    def test_failed_server_tts_falls_back_to_client_say(self) -> None:
+        class BrokenTTS:
+            name = "broken"
+
+            async def synthesize(self, text: str, language: str = "zh") -> bytes:
+                raise RuntimeError("tts down")
+
+        conn, collector = make_connection(tts=BrokenTTS())
+
+        async def scenario() -> None:
+            await create_session(conn)
+            await send_text(conn, "你好")
+            await conn.wait_idle()
+            self.assertEqual(collector.media, [])
+            self.assertEqual(collector.of_type("say")[0]["data"]["text"], "好的。")
+            self.assertIn("tts", [e["data"]["code"] for e in collector.of_type("error")])
+
+        run(scenario())
+
+
 class VoiceModalityTests(unittest.TestCase):
     def test_voice_input_transcribes_records_and_replies(self) -> None:
         stt = FakeSTT("帮我建个任务")
@@ -221,14 +242,22 @@ class VoiceModalityTests(unittest.TestCase):
             self.assertGreaterEqual(stt.calls[0][0], AUDIO_RATE * 2)
             transcripts = collector.of_type("live.transcript")
             user = [t for t in transcripts if t["data"]["role"] == "user"]
-            self.assertEqual(len(user), 1)
-            self.assertEqual(user[0]["data"]["modality"], "voice")
-            self.assertEqual(user[0]["data"]["text"], "帮我建个任务")
-            self.assertTrue(user[0]["data"]["final"])
+            # The recording is announced first, then filled in with text.
+            self.assertEqual(len(user), 2)
+            self.assertEqual(user[0]["data"]["record_id"], user[1]["data"]["record_id"])
+            self.assertEqual(user[0]["data"]["status"], "transcribing")
+            self.assertEqual(user[0]["data"]["text"], "")
+            self.assertFalse(user[0]["data"]["final"])
+            self.assertEqual(user[1]["data"]["modality"], "voice")
+            self.assertEqual(user[1]["data"]["text"], "帮我建个任务")
+            self.assertEqual(user[1]["data"]["status"], "done")
+            self.assertTrue(user[1]["data"]["final"])
+            self.assertEqual(user[1]["data"]["duration_ms"], 100)
             self.assertEqual(backend.calls[0]["prompt"].rsplit("User: ", 1)[-1],
                              "帮我建个任务")
             records = conn.records.list()
             self.assertEqual(records[0].modality, "voice")
+            self.assertEqual(records[0].status, "done")
             self.assertEqual(records[1].text, "收到。")
 
         run(scenario())
@@ -245,7 +274,13 @@ class VoiceModalityTests(unittest.TestCase):
             errors = collector.of_type("error")
             self.assertEqual(errors[-1]["data"]["code"], "audio")
             self.assertIn("没有检测到语音", errors[-1]["data"]["message"])
-            self.assertEqual(conn.records.list(), [])
+            # The failed recording stays in the record log with its reason.
+            records = conn.records.list()
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0].modality, "voice")
+            self.assertEqual(records[0].status, "error")
+            self.assertIn("没有检测到语音", records[0].error)
+            self.assertTrue(records[0].final)
 
         run(scenario())
 
@@ -325,6 +360,7 @@ class VoiceModalityTests(unittest.TestCase):
                 event["data"] for event in collector.of_type("live.transcript")
                 if event["data"]["role"] == "user"
                 and event["data"]["modality"] == "voice"
+                and event["data"]["status"] == "done"
             ]
             self.assertEqual(
                 [(item["utterance_id"], item["text"]) for item in voices],
@@ -580,6 +616,41 @@ class ControlAndConfigTests(unittest.TestCase):
             self.assertFalse(old.closed)
             self.assertIs(conn.agent.backend, old)
             self.assertEqual(collector.of_type("error")[-1]["data"]["code"], "config")
+            # The failed preset never becomes the reported/active config.
+            self.assertEqual(conn.config.agent.model_preset_id, "")
+            reported = collector.of_type("meeting.config")[-1]["data"]["config"]
+            self.assertEqual(reported["agent"]["model_preset_id"], "")
+
+        run(scenario())
+
+    def test_config_update_with_bad_engines_keeps_previous_fields(self) -> None:
+        conn, collector = make_connection(
+            config=MeetingConfig(speech={"stt": "fake:你好", "tts": "off"})
+        )
+        conn._owns_stt = True  # noqa: SLF001
+        conn._owns_tts = True  # noqa: SLF001
+        previous_stt = conn._stt  # noqa: SLF001
+        previous_tts = conn._tts  # noqa: SLF001
+
+        async def scenario() -> None:
+            await create_session(conn)
+            await conn.handle_text_frame(json.dumps({
+                "type": "meeting.config_update",
+                "data": {"stt": "nope:x", "tts": "nope:y", "effort": "deep"},
+            }))
+            errors = [e for e in collector.of_type("error")
+                      if e["data"]["code"] == "config"]
+            self.assertEqual(len(errors), 2)
+            self.assertEqual(conn.config.speech.stt, "fake:你好")
+            self.assertEqual(conn.config.speech.tts, "off")
+            self.assertIs(conn._stt, previous_stt)  # noqa: SLF001
+            self.assertIs(conn._tts, previous_tts)  # noqa: SLF001
+            # Fields that did apply still take effect.
+            self.assertEqual(conn.config.agent.effort, "deep")
+            reported = collector.of_type("meeting.config")[-1]["data"]["config"]
+            self.assertEqual(reported["speech"]["stt"], "fake:你好")
+            self.assertEqual(reported["speech"]["tts"], "off")
+            self.assertEqual(reported["agent"]["effort"], "deep")
 
         run(scenario())
 
@@ -780,7 +851,9 @@ class LocalSpeechPrepareTests(unittest.TestCase):
                  mock.patch.object(
                      local_speech,
                      "ensure_installed",
-                     side_effect=lambda spec, progress: (progress(0.5), progress(1.0)),
+                     side_effect=lambda spec, progress, cancel=None: (
+                         progress(0.5), progress(1.0)
+                     ),
                  ):
                 await create_session(conn)
                 await conn.wait_idle()
@@ -790,6 +863,169 @@ class LocalSpeechPrepareTests(unittest.TestCase):
             self.assertEqual(events[-1]["data"]["state"], "ready")
             self.assertEqual(events[-1]["data"]["spec"], "whisper:small")
             self.assertEqual(warmed, ["warm"])
+
+        run(scenario())
+
+    def _local_connection(
+        self, collector: "Collector", *, stt_spec: str = "whisper:small"
+    ) -> MeetingConnection:
+        port = MemoryPort()
+        port.add_project("p1")
+        return MeetingConnection(
+            session_id="s_m1",
+            meeting_id="m1",
+            project_id="p1",
+            config=MeetingConfig(speech={"stt": stt_spec, "tts": "off"}),
+            port=port,
+            backend=FakeAgentBackend(script=["好的。"]),
+            tts=OffTTS(),
+            send_event=collector.send_event,
+            send_media=collector.send_media,
+        )
+
+    def test_initial_stt_on_session_create_never_prepares_the_default(self) -> None:
+        collector = Collector()
+        conn = self._local_connection(collector)
+        requested: list[str] = []
+
+        def fake_install(spec, progress, cancel=None):
+            requested.append(spec)
+
+        async def scenario() -> None:
+            with mock.patch.object(local_speech, "installed", return_value=False), \
+                 mock.patch.object(local_speech, "ensure_installed", side_effect=fake_install), \
+                 mock.patch.object(local_speech, "_run", return_value=""):
+                await conn.handle_text_frame(json.dumps({
+                    "type": "session.create",
+                    "data": {"client": "t", "stt": "whisper:turbo"},
+                }))
+                await conn.wait_idle()
+            self.assertEqual(requested, ["whisper:turbo"])
+            self.assertEqual(conn.config.speech.stt, "whisper:turbo")
+            config = collector.of_type("meeting.config")[-1]["data"]["config"]
+            self.assertEqual(config["speech"]["stt"], "whisper:turbo")
+            specs = {e["data"]["spec"] for e in collector.of_type("speech.model")}
+            self.assertEqual(specs, {"whisper:turbo"})
+
+        run(scenario())
+
+    def test_initial_non_local_stt_starts_no_download(self) -> None:
+        collector = Collector()
+        conn = self._local_connection(collector)
+
+        async def scenario() -> None:
+            with mock.patch.object(
+                local_speech, "ensure_installed",
+                side_effect=AssertionError("must not download"),
+            ):
+                await conn.handle_text_frame(json.dumps({
+                    "type": "session.create",
+                    "data": {"client": "t", "stt": "fake:hi"},
+                }))
+                await conn.wait_idle()
+            self.assertIsNone(conn._speech_task)  # noqa: SLF001
+            self.assertEqual(collector.of_type("speech.model"), [])
+
+        run(scenario())
+
+    def _blocking_install(self, started: "threading.Event", seen: list):
+        def fake_install(spec, progress, cancel=None):
+            seen.append(cancel)
+            started.set()
+            # Stand-in for a chunked download: stop only when cancelled.
+            if not cancel.wait(timeout=5):
+                raise AssertionError("download was never cancelled")
+            raise local_speech.LocalSpeechCancelled("cancelled")
+        return fake_install
+
+    def test_switching_to_non_local_stt_cancels_the_running_download(self) -> None:
+        import threading
+
+        collector = Collector()
+        conn = self._local_connection(collector)
+        started = threading.Event()
+        seen: list = []
+
+        async def scenario() -> None:
+            with mock.patch.object(local_speech, "installed", return_value=False), \
+                 mock.patch.object(
+                     local_speech, "ensure_installed",
+                     side_effect=self._blocking_install(started, seen),
+                 ):
+                await create_session(conn)
+                await asyncio.to_thread(started.wait, 5)
+                self.assertTrue(started.is_set())
+                task = conn._speech_task  # noqa: SLF001
+                await conn.handle_text_frame(json.dumps({
+                    "type": "meeting.config_update",
+                    "data": {"stt": "fake:hi"},
+                }))
+                # The worker thread itself was told to stop, not just the
+                # asyncio wrapper.
+                self.assertTrue(seen[0].is_set())
+                self.assertIsNone(conn._speech_task)  # noqa: SLF001
+                await asyncio.wait([task], timeout=5)
+                self.assertTrue(task.done())
+            self.assertEqual(conn.config.speech.stt, "fake:hi")
+
+        run(scenario())
+
+    def test_switching_local_models_cancels_the_superseded_download(self) -> None:
+        import threading
+
+        collector = Collector()
+        conn = self._local_connection(collector)
+        started = threading.Event()
+        seen: list = []
+        blocking = self._blocking_install(started, seen)
+        installs: list[str] = []
+
+        def fake_install(spec, progress, cancel=None):
+            installs.append(spec)
+            if spec == "whisper:small":
+                return blocking(spec, progress, cancel)
+            return None
+
+        async def scenario() -> None:
+            with mock.patch.object(local_speech, "installed", return_value=False), \
+                 mock.patch.object(local_speech, "ensure_installed", side_effect=fake_install), \
+                 mock.patch.object(local_speech, "_run", return_value=""):
+                await create_session(conn)
+                await asyncio.to_thread(started.wait, 5)
+                await conn.handle_text_frame(json.dumps({
+                    "type": "meeting.config_update",
+                    "data": {"stt": "whisper:turbo"},
+                }))
+                self.assertTrue(seen[0].is_set())
+                await conn.wait_idle()
+            self.assertEqual(installs, ["whisper:small", "whisper:turbo"])
+            states = [
+                (e["data"]["spec"], e["data"]["state"])
+                for e in collector.of_type("speech.model")
+            ]
+            self.assertIn(("whisper:turbo", "ready"), states)
+            self.assertNotIn(("whisper:small", "error"), states)
+
+        run(scenario())
+
+    def test_close_cancels_the_download_thread(self) -> None:
+        import threading
+
+        collector = Collector()
+        conn = self._local_connection(collector)
+        started = threading.Event()
+        seen: list = []
+
+        async def scenario() -> None:
+            with mock.patch.object(local_speech, "installed", return_value=False), \
+                 mock.patch.object(
+                     local_speech, "ensure_installed",
+                     side_effect=self._blocking_install(started, seen),
+                 ):
+                await create_session(conn)
+                await asyncio.to_thread(started.wait, 5)
+                await conn.close()
+            self.assertTrue(seen[0].is_set())
 
         run(scenario())
 

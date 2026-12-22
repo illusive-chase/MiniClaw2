@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import {
   CircleAlert,
+  Eye,
+  EyeOff,
+  History,
   LoaderCircle,
   Mic,
   Pause,
@@ -26,8 +29,9 @@ import {
 import type { ModelPreset } from "../../types";
 import { useMeetingSession } from "../../useMeetingSession";
 import { DraftCard } from "./DraftCard";
+import { MeetingHistoryView } from "./MeetingHistoryView";
+import { MeetingTimeline } from "./MeetingTimeline";
 import { MicMeter } from "./MicMeter";
-import { VoiceMessage } from "./VoiceMessage";
 
 const inputClass =
   "h-7 rounded-md border border-line bg-surface px-1.5 text-[11px] text-ink outline-none focus:border-line-strong";
@@ -70,6 +74,8 @@ export function MeetingPanel({
   const [modelPreset, setModelPreset] = useState(defaultModelPresetId ?? "");
   const [paused, setPaused] = useState(false);
   const [gates, setGates] = useState<MeetingGateInfo[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
+  const [showReadOnly, setShowReadOnly] = useState(false);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const sttTouchedRef = useRef(false);
   const syncedRef = useRef(false);
@@ -106,8 +112,14 @@ export function MeetingPanel({
   }, [activeProjectId, state.phase]);
 
   useEffect(() => {
+    if (showHistory) return;
     transcriptEndRef.current?.scrollIntoView({ block: "end" });
-  }, [state.transcripts.length, state.transcripts[state.transcripts.length - 1]?.text]);
+  }, [
+    showHistory,
+    state.actions.length,
+    state.transcripts.length,
+    state.transcripts[state.transcripts.length - 1]?.text,
+  ]);
 
   /* Send the panel's initial choices once the session is live, so the
      meeting brain follows the project's model preset rather than only the
@@ -181,19 +193,40 @@ export function MeetingPanel({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-ink-muted transition hover:bg-surface-sunken hover:text-ink"
-          title="收起会议面板"
-          aria-label="收起会议面板"
-        >
-          <X size={15} />
-        </button>
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setShowHistory(!showHistory)}
+            className={
+              "inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] transition hover:bg-surface-sunken hover:text-ink " +
+              (showHistory ? "bg-surface-sunken text-ink" : "text-ink-muted")
+            }
+            title="历史会议"
+            aria-label="历史会议"
+            aria-pressed={showHistory}
+          >
+            <History size={14} /> 历史
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-ink-muted transition hover:bg-surface-sunken hover:text-ink"
+            title="收起会议面板"
+            aria-label="收起会议面板"
+          >
+            <X size={15} />
+          </button>
+        </div>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3">
-        {(phase === "idle" || phase === "error" || phase === "connecting") && (
+        {showHistory && (
+          <MeetingHistoryView
+            currentMeetingId={state.meetingId}
+            onBack={() => setShowHistory(false)}
+          />
+        )}
+        {!showHistory && (phase === "idle" || phase === "error" || phase === "connecting") && (
           <div className="rounded-lg border border-line bg-surface p-3">
             {phase === "connecting" ? (
               <div className="flex items-center gap-2 text-[12px] text-ink-muted">
@@ -240,40 +273,48 @@ export function MeetingPanel({
           </div>
         )}
 
-        {phase === "ended" && (
+        {!showHistory && phase === "ended" && (
           <div className="rounded-lg border border-line bg-surface p-3">
             <div className="text-[12.5px] font-medium text-ink-strong">会议已结束</div>
-            {state.minutes ? (
-              <div className="mt-1.5 space-y-1 text-[11.5px] text-ink-muted">
-                <div>记录条数：{state.minutes.records}</div>
-                <div>创建草稿：{state.minutes.drafts_created.length}</div>
-                {state.minutes.drafts_created.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {state.minutes.drafts_created.map((id) => (
-                      <span key={id} className="rounded bg-surface-sunken px-1.5 py-0.5 font-mono text-[10px]">
-                        {id.slice(0, 8)}
-                      </span>
-                    ))}
-                  </div>
-                )}
+            <div className="mt-1 space-y-1 text-[11.5px] text-ink-muted">
+              {state.minutes ? (
+                <div className="flex flex-wrap gap-x-3">
+                  <span>记录 {state.minutes.records} 条</span>
+                  <span>操作 {state.minutes.actions} 次</span>
+                  <span>新建草稿 {state.minutes.drafts_created.length} 个</span>
+                </div>
+              ) : (
+                <div>连接已关闭。</div>
+              )}
+              <div className="text-[10.5px] text-ink-subtle">
+                {state.minutes && !state.minutes.history
+                  ? "这场会议没有保存到本机历史。"
+                  : "下面的对话、录音和操作已保存在本机，可随时从「历史」打开复盘。"}
               </div>
-            ) : (
-              <p className="mt-1 text-[11.5px] text-ink-muted">连接已关闭。</p>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                reset();
-                setPaused(false);
-              }}
-              className="mt-2.5 inline-flex h-7 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 text-[11.5px] text-ink transition hover:bg-surface-sunken"
-            >
-              <RotateCcw size={13} /> 重新开始
-            </button>
+            </div>
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  reset();
+                  setPaused(false);
+                }}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 text-[11.5px] text-ink transition hover:bg-surface-sunken"
+              >
+                <RotateCcw size={13} /> 开始新会议
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowHistory(true)}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 text-[11.5px] text-ink transition hover:bg-surface-sunken"
+              >
+                <History size={13} /> 历史会议
+              </button>
+            </div>
           </div>
         )}
 
-        {phase === "live" && (
+        {!showHistory && phase === "live" && (
           <>
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="rounded-full bg-surface-sunken px-2 py-0.5 text-[10.5px] text-ink-muted">
@@ -395,46 +436,33 @@ export function MeetingPanel({
               </div>
             )}
 
+          </>
+        )}
+
+        {!showHistory && (phase === "live" || phase === "ended") && (
+          <>
+            {state.actions.some((action) => !action.mutating) && (
+              <button
+                type="button"
+                onClick={() => setShowReadOnly(!showReadOnly)}
+                className="inline-flex items-center gap-1 self-start text-[10.5px] text-ink-subtle transition hover:text-ink"
+              >
+                {showReadOnly ? <EyeOff size={12} /> : <Eye size={12} />}
+                {showReadOnly ? "隐藏只读查询" : "显示只读查询"}
+              </button>
+            )}
             <div className="flex min-h-[120px] flex-1 flex-col gap-2 rounded-lg border border-line bg-surface p-2.5">
-              {state.transcripts.length === 0 ? (
-                <p className="text-[11.5px] text-ink-subtle">
-                  还没有对话。输入文字，或按住下方按钮说话。
-                </p>
-              ) : (
-                state.transcripts.map((item) => {
-                  const isVoiceMessage =
-                    item.role === "user" && item.modality === "voice" && Boolean(item.audio_url);
-                  return (
-                    <div
-                      key={item.record_id}
-                      className={
-                        "max-w-[92%] rounded-lg px-2.5 py-1.5 text-[12px] leading-relaxed " +
-                        (item.role === "user"
-                          ? "self-end bg-brand-soft text-brand-ink"
-                          : "self-start bg-surface-sunken text-ink-strong") +
-                        (item.final || isVoiceMessage ? "" : " opacity-75")
-                      }
-                    >
-                      <div className="mb-0.5 text-[10px] text-ink-subtle">
-                        {item.role === "user" ? "你" : "助手"} · {item.modality === "voice" ? "语音" : "文字"}
-                        {!item.final && !isVoiceMessage ? " · 生成中" : ""}
-                      </div>
-                      {isVoiceMessage ? (
-                        <VoiceMessage
-                          src={item.audio_url as string}
-                          durationMs={item.audio_duration_ms ?? 0}
-                          text={item.text}
-                          status={item.status ?? "done"}
-                          error={item.error}
-                        />
-                      ) : (
-                        <div className="whitespace-pre-wrap break-words">{item.text}</div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-              {active && (
+              <MeetingTimeline
+                transcripts={state.transcripts}
+                actions={state.actions}
+                showReadOnly={showReadOnly}
+                emptyText={
+                  phase === "live"
+                    ? "还没有对话。输入文字，或按住下方按钮说话。"
+                    : "这场会议没有留下对话。"
+                }
+              />
+              {phase === "live" && active && (
                 <div className="self-start text-[11px] text-ink-muted">
                   <LoaderCircle size={12} className="mr-1 inline animate-spin" />
                   Agent 正在处理…
@@ -442,7 +470,11 @@ export function MeetingPanel({
               )}
               <div ref={transcriptEndRef} />
             </div>
+          </>
+        )}
 
+        {!showHistory && phase === "live" && (
+          <>
             {state.drafts.length > 0 && (
               <div className="space-y-1.5">
                 <div className="text-[11px] font-medium text-ink-muted">草稿</div>
@@ -485,7 +517,7 @@ export function MeetingPanel({
           </>
         )}
 
-        {state.errors.length > 0 && phase !== "live" && (
+        {!showHistory && state.errors.length > 0 && phase !== "live" && (
           <div className="rounded-md border border-state-error/30 bg-state-error-soft px-2.5 py-1.5 text-[11px] text-state-error">
             {state.errors.map((error, index) => (
               <div key={index} className="flex items-start gap-1">
@@ -497,7 +529,7 @@ export function MeetingPanel({
         )}
       </div>
 
-      {phase === "live" && (
+      {phase === "live" && !showHistory && (
         <div className="border-t border-line px-3 py-2.5">
           <div className="flex items-center gap-1.5">
             <input

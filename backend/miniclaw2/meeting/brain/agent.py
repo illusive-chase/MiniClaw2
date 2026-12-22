@@ -28,6 +28,7 @@ from .tools import ToolCall, ToolProtocolParser
 logger = logging.getLogger(__name__)
 
 TextCallback = Callable[[str], Awaitable[None]]
+ToolCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 EFFORT_BY_LEVEL: dict[str, str] = {
     "fast": "low",
@@ -833,8 +834,13 @@ class MeetingAgent:
             self.history = self.history[-self.max_history_messages:]
 
     async def respond(
-        self, user_text: str, *, on_text: TextCallback | None = None
+        self,
+        user_text: str,
+        *,
+        on_text: TextCallback | None = None,
+        on_tool: ToolCallback | None = None,
     ) -> AgentTurnResult:
+        """Run one turn. ``on_tool`` sees each tool call as soon as it returns."""
         text = (user_text or "").strip()
         if not text:
             return AgentTurnResult()
@@ -873,13 +879,19 @@ class MeetingAgent:
                             result = await self.coordinator.call_tool(
                                 payload.name, payload.arguments
                             )
-                            tool_results.append(
-                                {
-                                    "name": payload.name,
-                                    "arguments": payload.arguments,
-                                    "result": result,
-                                }
-                            )
+                            item = {
+                                "name": payload.name,
+                                "arguments": payload.arguments,
+                                "result": result,
+                            }
+                            tool_results.append(item)
+                            if on_tool is not None:
+                                try:
+                                    await on_tool(item)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:  # noqa: BLE001 - observers never break a turn
+                                    logger.exception("meeting tool observer failed")
                         elif kind == "tool_error":
                             tool_results.append({"name": None, "error": payload})
 

@@ -36,17 +36,45 @@ token 作为这些路由的 Bearer 凭据。主应用退出时会停止自己拉
 | 客户端事件 | 模态 | 行为 |
 | :--- | :--- | :--- |
 | `input.text.append {text, role?}` | `text` | 立即写入一条 `live.transcript`（`role` 默认 `user`）；`role=user` 时启动 agent 回合 |
-| 二进制 `audio_in` 帧 + `input.audio.end {role?}` | `voice` | 缓冲 PCM16；结束时先做静音检测（`heard_speech`），再走 STT、`clean_transcript`，写入 `live.transcript`；`role=user` 时启动 agent 回合；命中停止词（「停止」「stop」等）则中断当前回合 |
+| 二进制 `audio_in` 帧 + `input.audio.end {role?, utterance_id?}` | `voice` | 缓冲 PCM16；结束时**先**把录音存成一条 `status="transcribing"` 的语音记录（含已保存的 `audio` 文件名与 `duration_ms`）并发 `live.transcript`，再做静音检测、STT、`clean_transcript`；同一条记录随后更新为 `done`（带文字）或 `error`（带 `error` 原因）。`role=user` 且转写成功时启动 agent 回合；命中停止词（「停止」「stop」等）则中断当前回合 |
 
 - `role=agent` 的文本/语音输入只产生记录，不触发 agent 再回答一轮。
 - agent 回复以流式 `live.transcript`（`role=agent, modality=text, final=false`）实时更新，结束后发送 `final=true` 和 `say` 事件（客户端可用本机语音朗读，OpenSkydive 的默认做法）。
 - 若配置了服务端 TTS（如 `speech.tts="openai:gpt-4o-mini-tts"`），还会把合成的 PCM 以 `kind=3 voice_out` 二进制帧下发。
 
+- 转写失败的语音不会丢：录音与失败原因都留在记录里（`status="error"`），前端在对应气泡上显示原因并仍可回放。录音超过上限时没有可保存的音频，记录仍会留下原因。
+- 被打断的 agent 回复以 `interrupted=true` 定稿保存。
+
 所有记录同时保存在接入该会议的 `TranscriptLog` 中，可通过 `GET /meetings/{id}/records` 获取快照：
 
 ```json
-{"record_id": "r_…", "role": "user", "modality": "voice", "text": "…", "final": true, "ts": 1.0, "language": "zh"}
+{"record_id": "r_…", "role": "user", "modality": "voice", "text": "…", "final": true, "ts": 1.0, "language": "zh",
+ "utterance_id": "u_…", "status": "done", "error": "", "audio": "r_….wav", "duration_ms": 1500, "interrupted": false}
 ```
+
+## 2.1 会议历史与 agent 操作记录（只存本机）
+
+每场会议在本机持久化到 `$MINICLAW_HOME/meetings/<meeting_id>/`（`meeting/history.py`）：
+
+- `meeting.json`：元数据（开始/结束时间、状态 `live`/`ended`/`disconnected`、项目/车道、provider、模型、STT、记录/语音/转写失败/操作/改动计数，标题取第一句用户发言）
+- `timeline.jsonl`：只追加的记录与操作行；同一 `record_id` / `action_id` 再次写入时，读取方以最后一行为准（语音从 transcribing 到 done/error 不需要重写文件），截断的末行会被跳过
+- `audio/<record_id>.wav`：每段按住说话的录音，在转写**之前**写盘
+
+`meetings/` 加入了同步清单的 `EXCLUDED_ROOTS` 与存储 `.gitignore`，不参与元数据同步（录音体积大且属于隐私）。会议进程负责写，主应用只读；同一场会议断线重连沿用同一个目录；会议进程启动时会把仍标为 `live` 的旧会议改为 `disconnected`。
+
+agent 每次调用协调器工具（以及面板上的「提升执行」点击）都会生成一条操作记录，**在工具返回时立即**写入历史并广播 `meeting.action`，因此回合被打断前已经做了的改动也会留下记录：
+
+```json
+{"type": "meeting.action", "data": {"action_id": "a_…", "ts": 1.0, "tool": "create_draft", "source": "agent",
+ "mutating": true, "status": "ok", "summary": "创建草稿「补测试」", "detail": "<提示词>", "node_id": "…",
+ "label": "补测试", "code": "", "message": "", "project_id": "p1", "lane_id": "planspaces.…"}}
+```
+
+- `mutating=true`：建/改/删草稿、提升执行、重跑、停止、处理门控、选项目/车道。只读查询（列项目、看画布等）`mutating=false`，也会落盘，前端默认隐藏、可切换显示。
+- `status`：`ok` / `pending`（需要确认、自动车道 needs_ack）/ `rejected`（如权限门控不能语音放行、提升被拒）/ `error`。
+- 历史文件里还保存精简后的原始 `arguments` 与 `result`（大列表只留计数），线上事件不带这两项。
+
+`meeting.minutes` 额外带 `actions`、`meeting_id` 与 `history`（是否已保存到本机历史）。会议结束后前端面板**原地保留**整段对话与操作卡片，不再被纪要卡片替换；面板右上角「历史」打开本机历史列表，点开某场即可只读复盘（回放录音、查看转写失败原因与操作记录，可删除）。当前不生成 AI 纪要。
 
 ## 3. 其他客户端事件与大脑事件
 
@@ -110,6 +138,7 @@ preset 的模型名承载，不额外传参）。
 - `GET /health`
 - `GET /meetings/{id}`、`PATCH /meetings/{id}`、`GET /meetings/{id}/records`
 - 主应用侧：`GET /meeting/models`（会议大脑 provider/模型目录）
+- 主应用侧历史（读本机 `meetings/`）：`GET /meeting/history`（列表，新到旧）、`GET /meeting/history/{id}`（`{meeting, records, actions}`）、`GET /meeting/history/{id}/audio/{file}.wav`、`DELETE /meeting/history/{id}`
 - `WS /v1/session`
 - `POST /meetings/{id}/end`
 

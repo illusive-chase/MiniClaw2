@@ -13,15 +13,17 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocketState
 from pydantic import BaseModel, ConfigDict
 
 from ..audio import STT, TTS
 from ..brain.agent import AgentBackend
 from ..config import MeetingConfig
+from ..history import MeetingHistoryStore, MeetingJournal
 from ..ports import WorkspacePort
 from ..protocol import ErrorEvent, encode_envelope
-from ..session import MeetingConnection
-from ..token import TokenError
+from ..session import MeetingConnection, engine_config_problems
+from ..token import TokenError, instance_fingerprint
 from .sessions import SessionRegistry
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,14 @@ class MeetingUpdateRequest(BaseModel):
     language: str | None = None
     stt: str | None = None
     tts: str | None = None
+
+
+async def _close_socket(websocket: WebSocket, code: int, reason: str) -> None:
+    """Close a client socket, ignoring one that is already gone."""
+    try:
+        await websocket.close(code=code, reason=reason)
+    except Exception:  # noqa: BLE001 - already closed or disconnected
+        pass
 
 
 def _bearer(authorization: str | None) -> str:
@@ -56,8 +66,47 @@ def create_meeting_app(
 ) -> FastAPI:
     app = FastAPI(title="MiniClaw2 Meeting")
     registry = SessionRegistry(secret)
+    instance = instance_fingerprint(
+        secret, store_root=store_root, workspace_url=workspace_url
+    )
     default_config = config or MeetingConfig()
     connections: dict[str, MeetingConnection] = {}
+    # The socket behind each live connection, so ending a meeting over HTTP
+    # (or a newer connection replacing this one) can close it and wake the
+    # handler blocked in ``websocket.receive()``.
+    sockets: dict[str, WebSocket] = {}
+    # Host-local history (``<store>/meetings/<id>/``); one journal per
+    # meeting, reused when the client reconnects.
+    history = (
+        MeetingHistoryStore.for_store(store_root) if store_root is not None else None
+    )
+    journals: dict[str, MeetingJournal] = {}
+    if history is not None:
+        # A fresh meeting process has no live connections: meetings left
+        # "live" by a previous process were cut off, not still running.
+        history.mark_interrupted()
+
+    def journal_for(meeting_id: str, started_at: float) -> MeetingJournal | None:
+        if history is None:
+            return None
+        journal = journals.get(meeting_id)
+        if journal is None:
+            journal = history.open(meeting_id, started_at=started_at)
+            if journal is None:
+                return None
+            journals[meeting_id] = journal
+        else:
+            journal.update(status="live", ended_at=None)
+        return journal
+
+    def finish_journal(meeting_id: str, status: str) -> None:
+        journal = journals.get(meeting_id)
+        if journal is None:
+            return
+        journal.finish(status)  # type: ignore[arg-type]
+        if status == "ended":
+            journals.pop(meeting_id, None)
+
     if port is None and not workspace_url:
         from ..adapters.memory import MemoryPort
 
@@ -75,6 +124,7 @@ def create_meeting_app(
         return {
             "ok": True,
             "protocol": "openskydive-v1",
+            "instance": instance,
             "bind": f"{default_config.bind_host}:{default_config.bind_port}",
             "speech": {
                 "stt": default_config.speech.stt,
@@ -122,8 +172,10 @@ def create_meeting_app(
         session = registry.ensure_for_claims(claims, default_config)
         if session.status == "ended":
             raise HTTPException(410, "meeting ended")
+        connection = connections.get(meeting_id)
+        current = connection.config if connection is not None else session.config
         try:
-            update = session.config.model_dump()
+            update = current.model_dump()
             if req.effort is not None:
                 update["agent"]["effort"] = req.effort
             if req.model_preset_id is not None:
@@ -137,10 +189,24 @@ def create_meeting_app(
             new_config = MeetingConfig.model_validate(update)
         except Exception as exc:  # noqa: BLE001 - pydantic validation error
             raise HTTPException(400, str(exc)) from exc
-        session.config = new_config
-        connection = connections.get(meeting_id)
+        # Reject a change whose engine cannot be built rather than reporting
+        # a config that never took effect.
         if connection is not None:
-            await connection.update_config(new_config)
+            problems = connection.config_problems(new_config)
+        else:
+            problems = engine_config_problems(
+                new_config,
+                current,
+                store_root=store_root,
+                agent=backend is None,
+                stt=stt is None,
+                tts=tts is None,
+            )
+        if problems:
+            raise HTTPException(400, "; ".join(problems)[:500])
+        if connection is not None:
+            new_config = await connection.update_config(new_config)
+        session.config = new_config
         return {**registry.describe(session), "config": new_config.model_dump()}
 
     @app.websocket("/v1/session")
@@ -170,11 +236,15 @@ def create_meeting_app(
         await websocket.accept()
         session_id = f"s_{claims.meeting_id}"
 
+        # Once the socket was closed from elsewhere (HTTP end, a replacing
+        # connection) late output from in-flight work is dropped, not raised.
         async def send_event(event: dict[str, Any]) -> None:
-            await websocket.send_json(event)
+            if websocket.application_state == WebSocketState.CONNECTED:
+                await websocket.send_json(event)
 
         async def send_media(frame: bytes) -> None:
-            await websocket.send_bytes(frame)
+            if websocket.application_state == WebSocketState.CONNECTED:
+                await websocket.send_bytes(frame)
 
         connection_port = port
         owns_port = False
@@ -200,6 +270,7 @@ def create_meeting_app(
                 store_root=store_root,
                 send_event=send_event,
                 send_media=send_media,
+                journal=journal_for(claims.meeting_id, session.created_at),
             )
         except Exception as exc:  # noqa: BLE001 - report over the wire
             envelope = encode_envelope(
@@ -217,15 +288,23 @@ def create_meeting_app(
             return
 
         previous = connections.get(claims.meeting_id)
+        previous_socket = sockets.get(claims.meeting_id)
+        connections[claims.meeting_id] = connection
+        sockets[claims.meeting_id] = websocket
         if previous is not None:
             await previous.close()
-        connections[claims.meeting_id] = connection
+        if previous_socket is not None and previous_socket is not websocket:
+            await _close_socket(previous_socket, 4409, "replaced by a newer connection")
         session.status = "active"
 
         try:
             while True:
                 message = await websocket.receive()
                 if message["type"] == "websocket.disconnect":
+                    break
+                if connection.ended:
+                    # Ended elsewhere (HTTP end or a newer connection) while
+                    # this frame was in flight: never act on it.
                     break
                 try:
                     text = message.get("text")
@@ -238,6 +317,8 @@ def create_meeting_app(
                 except Exception as exc:  # noqa: BLE001 - keep the session alive
                     logger.exception("meeting session frame failed")
                     await connection.emit_error("internal", str(exc)[:300])
+                if connections.get(claims.meeting_id) is connection:
+                    session.config = connection.config
                 if connection.ended:
                     break
         except WebSocketDisconnect:
@@ -245,6 +326,8 @@ def create_meeting_app(
         finally:
             if connections.get(claims.meeting_id) is connection:
                 connections.pop(claims.meeting_id, None)
+            if sockets.get(claims.meeting_id) is websocket:
+                sockets.pop(claims.meeting_id, None)
             end_requested = connection.end_requested
             await connection.close()
             if owns_port:
@@ -253,6 +336,9 @@ def create_meeting_app(
                     await aclose()
             if end_requested:
                 registry.end(claims.meeting_id)
+                finish_journal(claims.meeting_id, "ended")
+            elif claims.meeting_id not in connections:
+                finish_journal(claims.meeting_id, "disconnected")
 
     @app.post("/meetings/{meeting_id}/end")
     async def end(
@@ -263,11 +349,16 @@ def create_meeting_app(
         if claims.meeting_id != meeting_id:
             raise HTTPException(401, "token does not belong to this meeting")
         connection = connections.pop(meeting_id, None)
+        websocket = sockets.pop(meeting_id, None)
         minutes: dict[str, Any] | None = None
         if connection is not None:
             await connection.close()
             minutes = connection.minutes().model_dump()
         session = registry.end(meeting_id)
+        finish_journal(meeting_id, "ended")
+        if websocket is not None:
+            # Closing the socket wakes the session handler out of receive().
+            await _close_socket(websocket, 4410, "meeting ended")
         if session is None:
             return {"ok": True, "meeting_id": meeting_id}
         result: dict[str, Any] = {"ok": True, **registry.describe(session)}

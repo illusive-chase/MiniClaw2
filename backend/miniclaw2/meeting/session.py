@@ -16,7 +16,9 @@ one brain; this module only moves bytes and records turns.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -59,6 +61,7 @@ from .protocol import (
     LiveActivityEvent,
     LiveStateEvent,
     LiveTranscriptEvent,
+    MeetingActionEvent,
     MeetingConfigEvent,
     MeetingConfigUpdateMessage,
     MeetingControlMessage,
@@ -76,6 +79,7 @@ from .protocol import (
     parse_client_envelope,
     pcm_valid,
 )
+from .history import MeetingAction, MeetingJournal, build_action
 from .records import TranscriptLog, TranscriptRecord, new_record_id
 
 logger = logging.getLogger(__name__)
@@ -91,6 +95,77 @@ async def _noop_event(event: dict[str, Any]) -> None:
 
 async def _noop_media(frame: bytes) -> None:
     del frame
+
+
+def _agent_changed(new: MeetingConfig, old: MeetingConfig) -> bool:
+    return new.agent.model_preset_id != old.agent.model_preset_id
+
+
+def _stt_changed(new: MeetingConfig, old: MeetingConfig) -> bool:
+    return (
+        new.speech.stt != old.speech.stt
+        or new.speech.stt_language != old.speech.stt_language
+        or new.speech.whisper_local_url != old.speech.whisper_local_url
+        or new.language != old.language
+    )
+
+
+def _tts_changed(new: MeetingConfig, old: MeetingConfig) -> bool:
+    return (
+        new.speech.tts != old.speech.tts
+        or new.speech.tts_voice != old.speech.tts_voice
+        or new.speech.tts_model != old.speech.tts_model
+    )
+
+
+def _build_stt_for(config: MeetingConfig) -> STT:
+    return build_stt(
+        config.speech.stt,
+        language=config.speech.stt_language or config.language,
+        whisper_local_url=config.speech.whisper_local_url,
+    )
+
+
+def _build_tts_for(config: MeetingConfig) -> TTS:
+    return build_tts(
+        config.speech.tts,
+        voice=config.speech.tts_voice,
+        model=config.speech.tts_model,
+    )
+
+
+def engine_config_problems(
+    new: MeetingConfig,
+    previous: MeetingConfig,
+    *,
+    store_root: Path | None = None,
+    agent: bool = True,
+    stt: bool = True,
+    tts: bool = True,
+) -> list[str]:
+    """Why the engines ``new`` selects cannot be built, empty when they can.
+
+    Engine constructors are pure, so this builds and discards them. Callers
+    use it to reject a config change outright instead of reporting a config
+    whose engine never took effect.
+    """
+    problems: list[str] = []
+    if agent and _agent_changed(new, previous):
+        try:
+            build_agent_backend(new.agent, store_root=store_root)
+        except Exception as exc:  # noqa: BLE001 - reported to the caller
+            problems.append(f"model preset: {exc}")
+    if stt and _stt_changed(new, previous):
+        try:
+            _build_stt_for(new)
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"stt: {exc}")
+    if tts and _tts_changed(new, previous):
+        try:
+            _build_tts_for(new)
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"tts: {exc}")
+    return problems
 
 
 class MeetingConnection:
@@ -112,6 +187,7 @@ class MeetingConnection:
         lane_id: str = "",
         send_event: EventSender | None = None,
         send_media: MediaSender | None = None,
+        journal: MeetingJournal | None = None,
     ) -> None:
         self.session_id = session_id
         self.meeting_id = meeting_id
@@ -119,6 +195,11 @@ class MeetingConnection:
         self.config = config
         self.port = port
         self.records = records if records is not None else TranscriptLog()
+        # Host-local history: records, recordings and actions survive the
+        # connection and the meeting process (see ``meeting/history.py``).
+        self.journal = journal
+        if journal is not None:
+            self.records.sink = journal.write_record
         self._send_event_raw = send_event or _noop_event
         self._send_media_raw = send_media or _noop_media
         self._send_lock = asyncio.Lock()
@@ -148,17 +229,9 @@ class MeetingConnection:
         )
 
         self._owns_stt = stt is None
-        self._stt = stt or build_stt(
-            config.speech.stt,
-            language=config.speech.stt_language or config.language,
-            whisper_local_url=config.speech.whisper_local_url,
-        )
+        self._stt = stt or _build_stt_for(config)
         self._owns_tts = tts is None
-        self._tts = tts or build_tts(
-            config.speech.tts,
-            voice=config.speech.tts_voice,
-            model=config.speech.tts_model,
-        )
+        self._tts = tts or _build_tts_for(config)
 
         self.started = False
         self.ended = False
@@ -172,7 +245,11 @@ class MeetingConnection:
         self._transcription_task: asyncio.Task[Any] | None = None
         self._turn_task: asyncio.Task[Any] | None = None
         self._speech_task: asyncio.Task[Any] | None = None
+        self._speech_spec = ""
+        self._speech_cancel: threading.Event | None = None
         self._drafts_created: list[str] = []
+        self._actions: list[MeetingAction] = []
+        self._node_labels: dict[str, str] = {}
         self._last_context_key: tuple[str, str, str, str, str] | None = None
 
     # ------------------------------------------------------------- output ---
@@ -223,10 +300,26 @@ class MeetingConnection:
 
     # ------------------------------------------------------------ lifecycle ---
 
-    async def start(self) -> None:
+    async def start(self, *, stt: str | None = None) -> None:
+        """Begin the session; ``stt`` is the client's initial STT choice.
+
+        Applying the initial choice before preparing speech keeps the default
+        on-device model from downloading when the client picked another one.
+        """
         if self.started:
             return
+        initial: MeetingConfig | None = None
+        if stt and stt != self.config.speech.stt:
+            update = self.config.model_dump()
+            update["speech"]["stt"] = stt
+            try:
+                requested = MeetingConfig.model_validate(update)
+            except Exception as exc:  # noqa: BLE001 - pydantic validation
+                await self._emit_error("config", str(exc)[:300])
+            else:
+                initial = await self._apply_config(requested)
         self.started = True
+        self._journal_engine()
         await self.emit(SessionCreatedEvent(
             session=self.session_id,
             project_id=self.project_id,
@@ -242,10 +335,16 @@ class MeetingConnection:
             language=self.config.language,
         ))
         await self._emit_workspace_context(force=True)
+        if initial is not None:
+            await self.emit(MeetingConfigEvent(config=initial.model_dump()))
         self._schedule_speech_prepare()
 
     async def close(self) -> None:
         self.ended = True
+        # Stop a model download in its worker thread too: cancelling the
+        # asyncio wrapper alone would leave it running (and holding the
+        # install lock) after the meeting is gone.
+        self._cancel_speech_prepare()
         for task in (
             self._transcription_task, self._turn_task, self._speech_task
         ):
@@ -279,11 +378,29 @@ class MeetingConnection:
             else:
                 await asyncio.sleep(0)
 
+    def config_problems(self, requested: MeetingConfig) -> list[str]:
+        """Why ``requested`` cannot take effect on this connection."""
+        return engine_config_problems(
+            requested,
+            self.config,
+            store_root=self._store_root,
+            agent=self._owns_backend,
+            stt=self._owns_stt,
+            tts=self._owns_tts,
+        )
+
     def minutes(self) -> MeetingMinutesEvent:
         return MeetingMinutesEvent(
             drafts_created=list(self._drafts_created),
             records=len(self.records.list()),
+            actions=len(self._actions),
+            meeting_id=self.meeting_id,
+            history=self.journal is not None,
         )
+
+    def _journal_update(self, **fields: Any) -> None:
+        if self.journal is not None:
+            self.journal.update(**fields)
 
     # ------------------------------------------------------------- inbound ---
 
@@ -303,7 +420,7 @@ class MeetingConnection:
                 )
                 return
             self.capabilities = set(message.capabilities)
-            await self.start()
+            await self.start(stt=message.stt)
             return
         if isinstance(message, SessionCreateMessage):
             await self.start()
@@ -378,11 +495,13 @@ class MeetingConnection:
         if self._audio_overflow:
             self._audio_overflow = False
             self._audio.clear()
-            await self._emit_error(
-                "audio",
-                f"录音超过 {self.config.speech.max_talk_seconds:.0f} 秒上限，"
-                "这段没有转写",
-                utterance_id,
+            await self._record_voice_failure(
+                role=message.role,
+                utterance_id=utterance_id,
+                error=(
+                    f"录音超过 {self.config.speech.max_talk_seconds:.0f} 秒上限，"
+                    "这段没有转写"
+                ),
             )
             return
         if not self._audio:
@@ -392,7 +511,13 @@ class MeetingConnection:
             return
         pcm = bytes(self._audio)
         self._audio.clear()
-        self._utterances.put_nowait((pcm, message.role, utterance_id))
+        # The recording becomes a record (and a saved file) before it is
+        # transcribed, so it is kept in the history even if transcription
+        # fails or the meeting ends first.
+        record = await self._record_voice_received(
+            role=message.role, utterance_id=utterance_id, pcm=pcm
+        )
+        self._utterances.put_nowait((pcm, record.record_id, utterance_id))
         if (
             self._transcription_task is None
             or self._transcription_task.done()
@@ -405,38 +530,37 @@ class MeetingConnection:
         """Transcribe recordings one at a time, in the order they were sent."""
         while True:
             try:
-                pcm, role, utterance_id = self._utterances.get_nowait()
+                pcm, record_id, utterance_id = self._utterances.get_nowait()
             except asyncio.QueueEmpty:
                 return
-            await self._transcribe_and_handle(pcm, role, utterance_id)
+            await self._transcribe_and_handle(pcm, record_id, utterance_id)
 
     async def _transcribe_and_handle(
-        self, pcm: bytes, role: str, utterance_id: str = ""
+        self, pcm: bytes, record_id: str, utterance_id: str = ""
     ) -> None:
+        record = self.records.get(record_id)
+        if record is None:
+            return
         rate = self.audio_rate
         min_bytes = int(rate * 2 * 0.1)
         if len(pcm) < min_bytes:
-            await self._emit_error(
-                "audio", "录音太短，请按住按钮多说一会儿", utterance_id
-            )
+            await self._voice_failed(record, "录音太短，请按住按钮多说一会儿")
             return
         if not heard_speech(pcm, rate):
             logger.info(
                 "meeting audio rejected as silence: %d bytes, rms %.1f dBFS",
                 len(pcm), rms_dbfs(pcm),
             )
-            await self._emit_error(
-                "audio", "没有检测到语音，请靠近麦克风再说一次", utterance_id
-            )
+            await self._voice_failed(record, "没有检测到语音，请靠近麦克风再说一次")
             return
         prepared = prepare_for_stt(pcm, rate)
         try:
             text = await self._stt.transcribe(prepared, rate)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001 - surfaced over the wire
             logger.warning("meeting transcription failed: %s", exc)
-            await self._emit_error(
-                "audio", f"转写失败：{str(exc)[:200]}", utterance_id
-            )
+            await self._voice_failed(record, f"转写失败：{str(exc)[:200]}")
             return
         text = clean_transcript(text)
         if not text:
@@ -444,14 +568,15 @@ class MeetingConnection:
                 "meeting audio transcribed empty: %d bytes, rms %.1f dBFS",
                 len(pcm), rms_dbfs(pcm),
             )
-            await self._emit_error(
-                "audio", "没有识别出语音内容，请再说一次", utterance_id
-            )
+            await self._voice_failed(record, "没有识别出语音内容，请再说一次")
             return
-        await self._record_input(
-            role=role, modality="voice", text=text, utterance_id=utterance_id
-        )  # type: ignore[arg-type]
-        if role != "user":
+        await self._emit_record(self.records.upsert(record.model_copy(update={
+            "text": text,
+            "status": "done",
+            "final": True,
+            "error": "",
+        })))
+        if record.role != "user":
             return
         if is_stop(text):
             await self._cancel_turn()
@@ -460,27 +585,85 @@ class MeetingConnection:
             return
         await self._start_turn(text)
 
-    async def _record_input(
-        self, *, role: str, modality: str, text: str, utterance_id: str = ""
+    async def _record_voice_received(
+        self, *, role: str, utterance_id: str, pcm: bytes
     ) -> TranscriptRecord:
-        now = time.time()
+        record_id = new_record_id()
+        audio = ""
+        if self.journal is not None:
+            audio = self.journal.save_audio(record_id, pcm, self.audio_rate)
         record = self.records.append(
             role=role,  # type: ignore[arg-type]
-            modality=modality,  # type: ignore[arg-type]
-            text=text,
-            ts=now,
+            modality="voice",
+            text="",
+            ts=time.time(),
             language=self.config.language,
+            final=False,
+            record_id=record_id,
+            utterance_id=utterance_id,
+            status="transcribing",
+            audio=audio,
+            duration_ms=int(len(pcm) / 2 / max(1, self.audio_rate) * 1000),
         )
+        await self._emit_record(record)
+        return record
+
+    async def _record_voice_failure(
+        self, *, role: str, utterance_id: str, error: str
+    ) -> None:
+        """A recording rejected before transcription (no audio kept)."""
+        record = self.records.append(
+            role=role,  # type: ignore[arg-type]
+            modality="voice",
+            text="",
+            ts=time.time(),
+            language=self.config.language,
+            final=True,
+            utterance_id=utterance_id,
+            status="error",
+            error=error,
+        )
+        await self._emit_record(record)
+        await self._emit_error("audio", error, utterance_id)
+
+    async def _voice_failed(self, record: TranscriptRecord, error: str) -> None:
+        updated = self.records.upsert(record.model_copy(update={
+            "status": "error",
+            "error": error,
+            "final": True,
+        }))
+        await self._emit_record(updated)
+        await self._emit_error("audio", error, record.utterance_id)
+
+    async def _emit_record(self, record: TranscriptRecord) -> None:
         await self.emit(LiveTranscriptEvent(
             record_id=record.record_id,
             role=record.role,
             modality=record.modality,
             text=record.text,
-            final=True,
+            final=record.final,
             ts=record.ts,
             language=record.language,
-            utterance_id=utterance_id,
+            utterance_id=record.utterance_id,
+            status=record.status,
+            error=record.error,
+            audio=record.audio,
+            duration_ms=record.duration_ms,
+            interrupted=record.interrupted,
         ))
+
+    async def _record_input(
+        self, *, role: str, modality: str, text: str, utterance_id: str = ""
+    ) -> TranscriptRecord:
+        record = self.records.append(
+            role=role,  # type: ignore[arg-type]
+            modality=modality,  # type: ignore[arg-type]
+            text=text,
+            ts=time.time(),
+            language=self.config.language,
+            utterance_id=utterance_id,
+        )
+        await self._emit_record(record)
         return record
 
     async def _handle_lane_focus(self, message: LaneFocusMessage) -> None:
@@ -532,6 +715,12 @@ class MeetingConnection:
         if not force and key == self._last_context_key:
             return
         self._last_context_key = key
+        self._journal_update(
+            project_id=project_id,
+            project_name=project_name if project_id else "",
+            lane_id=lane_id,
+            lane_title=lane_title,
+        )
         await self.emit(WorkspaceContextEvent(
             project_id=project_id,
             project_name=project_name,
@@ -543,8 +732,7 @@ class MeetingConnection:
     async def _handle_config_update(
         self, message: MeetingConfigUpdateMessage
     ) -> None:
-        previous = self.config
-        update = previous.model_dump()
+        update = self.config.model_dump()
         if message.effort is not None:
             update["agent"]["effort"] = message.effort
         if message.model_preset_id is not None:
@@ -556,97 +744,123 @@ class MeetingConnection:
         if message.tts is not None:
             update["speech"]["tts"] = message.tts
         try:
-            new_config = MeetingConfig.model_validate(update)
+            requested = MeetingConfig.model_validate(update)
         except Exception as exc:  # noqa: BLE001 - pydantic validation
             await self._emit_error("config", str(exc)[:300])
             return
-        await self._apply_config(new_config, previous)
-        await self.emit(MeetingConfigEvent(config=new_config.model_dump()))
+        committed = await self._apply_config(requested)
+        await self.emit(MeetingConfigEvent(config=committed.model_dump()))
 
-    async def update_config(self, new_config: MeetingConfig) -> None:
-        """Apply a live config change from the HTTP PATCH endpoint."""
+    async def update_config(self, new_config: MeetingConfig) -> MeetingConfig:
+        """Apply a live config change from the HTTP PATCH endpoint.
+
+        Returns the config that actually took effect.
+        """
+        committed = await self._apply_config(new_config)
+        await self.emit(MeetingConfigEvent(config=committed.model_dump()))
+        return committed
+
+    async def _apply_config(self, requested: MeetingConfig) -> MeetingConfig:
+        """Switch to ``requested`` and return the config now in effect.
+
+        Each engine (agent backend, STT, TTS) is built before its fields are
+        committed. When a build fails, those fields keep their previous
+        values alongside the engine still in use, and a ``config`` error is
+        emitted, so ``meeting.config`` never names an engine that is not
+        serving requests.
+        """
         previous = self.config
-        await self._apply_config(new_config, previous)
-        await self.emit(MeetingConfigEvent(config=new_config.model_dump()))
+        agent_config = requested.agent
+        speech_config = requested.speech
 
-    async def _apply_config(
-        self, new_config: MeetingConfig, previous: MeetingConfig
-    ) -> None:
-        self.config = new_config
-        self.agent.set_effort(new_config.agent.effort)
-        self.agent.language = new_config.language
-        if (
-            self._owns_backend
-            and new_config.agent.model_preset_id
-            != previous.agent.model_preset_id
-        ):
+        new_backend: AgentBackend | None = None
+        if self._owns_backend and _agent_changed(requested, previous):
             try:
-                backend = build_agent_backend(
-                    new_config.agent, store_root=self._store_root
+                new_backend = build_agent_backend(
+                    requested.agent, store_root=self._store_root
                 )
             except Exception:  # noqa: BLE001 - keep the previous backend
                 logger.exception("failed to rebuild meeting agent backend")
                 await self._emit_error(
                     "config", "cannot resolve the requested model preset"
                 )
-            else:
-                previous_backend = self._backend
-                self._backend = backend
-                self.agent.set_backend(backend)
-                if previous_backend is not backend:
-                    try:
-                        await previous_backend.close()
-                    except Exception:  # noqa: BLE001 - best effort cleanup
-                        logger.debug("closing previous meeting backend failed")
+                agent_config = agent_config.model_copy(update={
+                    "model_preset_id": previous.agent.model_preset_id,
+                })
+
+        new_stt: STT | None = None
+        if self._owns_stt and _stt_changed(requested, previous):
+            try:
+                new_stt = _build_stt_for(requested)
+            except Exception as exc:  # noqa: BLE001 - keep the previous STT
+                await self._emit_error("config", str(exc)[:300])
+                speech_config = speech_config.model_copy(update={
+                    "stt": previous.speech.stt,
+                    "stt_language": previous.speech.stt_language,
+                    "whisper_local_url": previous.speech.whisper_local_url,
+                })
+
+        new_tts: TTS | None = None
+        if self._owns_tts and _tts_changed(requested, previous):
+            try:
+                new_tts = _build_tts_for(requested)
+            except Exception as exc:  # noqa: BLE001 - keep the previous TTS
+                await self._emit_error("config", str(exc)[:300])
+                speech_config = speech_config.model_copy(update={
+                    "tts": previous.speech.tts,
+                    "tts_voice": previous.speech.tts_voice,
+                    "tts_model": previous.speech.tts_model,
+                })
+
+        committed = requested.model_copy(update={
+            "agent": agent_config,
+            "speech": speech_config,
+        })
+        self.config = committed
+        self.agent.set_effort(committed.agent.effort)
+        self.agent.language = committed.language
+
+        if new_backend is not None:
+            previous_backend = self._backend
+            self._backend = new_backend
+            self.agent.set_backend(new_backend)
+            if previous_backend is not new_backend:
+                try:
+                    await previous_backend.close()
+                except Exception:  # noqa: BLE001 - best effort cleanup
+                    logger.debug("closing previous meeting backend failed")
+            if self.started:
                 await self.emit(LiveStateEvent(
                     on=True,
                     provider=self.provider_name,
                     audio_rate=self.audio_rate,
-                    language=new_config.language,
+                    language=committed.language,
                 ))
-        if self._owns_stt and (
-            new_config.speech.stt != previous.speech.stt
-            or new_config.speech.stt_language
-            != previous.speech.stt_language
-            or new_config.language != previous.language
-        ):
-            try:
-                self._stt = build_stt(
-                    new_config.speech.stt,
-                    language=(
-                        new_config.speech.stt_language
-                        or new_config.language
-                    ),
-                    whisper_local_url=new_config.speech.whisper_local_url,
-                )
-            except Exception as exc:  # noqa: BLE001
-                await self._emit_error("config", str(exc)[:300])
-            else:
-                self._schedule_speech_prepare()
-        if (
-            self._owns_tts
-            and (
-                new_config.speech.tts != previous.speech.tts
-                or new_config.speech.tts_voice != previous.speech.tts_voice
-                or new_config.speech.tts_model != previous.speech.tts_model
-            )
-        ):
-            try:
-                self._tts = build_tts(
-                    new_config.speech.tts,
-                    voice=new_config.speech.tts_voice,
-                    model=new_config.speech.tts_model,
-                )
-            except Exception as exc:  # noqa: BLE001
-                await self._emit_error("config", str(exc)[:300])
+        if new_stt is not None:
+            self._stt = new_stt
+            self._schedule_speech_prepare()
+        if new_tts is not None:
+            self._tts = new_tts
+        self._journal_engine()
+        return committed
+
+    def _journal_engine(self) -> None:
+        self._journal_update(
+            provider=self.provider_name,
+            model_preset_id=self.config.agent.model_preset_id,
+            stt=self.config.speech.stt,
+            language=self.config.language,
+        )
 
     async def _handle_promote_click(self, message: DraftPromoteMessage) -> None:
         """Promote confirmed by an explicit click in the meeting panel."""
         node_id = (message.node_id or "").strip()
         if not node_id:
             return
-        result = await self.coordinator.call_tool(
-            "promote_draft", {"node_id": node_id, "confirmed": True}
+        arguments = {"node_id": node_id, "confirmed": True}
+        result = await self.coordinator.call_tool("promote_draft", arguments)
+        await self._record_action(
+            "promote_draft", arguments, result, source="panel"
         )
         await self.emit(PromoteResultEvent(
             node_id=node_id,
@@ -658,17 +872,44 @@ class MeetingConnection:
     # ------------------------------------------------------- local speech ---
 
     def _schedule_speech_prepare(self) -> None:
-        if not local_speech.is_local(self.config.speech.stt):
-            return
-        if self._speech_task is not None and not self._speech_task.done():
-            self._speech_task.cancel()
-        self._speech_task = asyncio.create_task(self._prepare_speech())
+        """Prepare the selected on-device model, cancelling a superseded one.
 
-    async def _prepare_speech(self) -> None:
-        """Install (if needed) and warm the selected on-device speech model."""
-        spec = self.config.speech.stt
-        if not local_speech.is_local(spec):
+        A preparation already running for the same model is kept (it warms
+        whatever engine is current when it finishes). Any other running
+        preparation is cancelled for real: its worker thread stops
+        downloading at the next chunk and releases the install lock, also
+        when the new selection is not an on-device model at all.
+        """
+        if not self.started:
             return
+        spec = self.config.speech.stt
+        wanted = spec if local_speech.is_local(spec) else ""
+        running = self._speech_task is not None and not self._speech_task.done()
+        if running and wanted and wanted == self._speech_spec:
+            return
+        if running:
+            self._cancel_speech_prepare()
+        self._speech_task = None
+        self._speech_spec = ""
+        self._speech_cancel = None
+        if not wanted:
+            return
+        cancel = threading.Event()
+        self._speech_spec = wanted
+        self._speech_cancel = cancel
+        self._speech_task = asyncio.create_task(
+            self._prepare_speech(wanted, cancel)
+        )
+
+    def _cancel_speech_prepare(self) -> None:
+        if self._speech_cancel is not None:
+            self._speech_cancel.set()
+        task = self._speech_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _prepare_speech(self, spec: str, cancel: threading.Event) -> None:
+        """Install (if needed) and warm the selected on-device speech model."""
         try:
             if not local_speech.installed(spec):
                 await self.emit(SpeechModelEvent(
@@ -687,9 +928,12 @@ class MeetingConnection:
                         )
                     )
 
-                await asyncio.to_thread(
-                    local_speech.ensure_installed, spec, on_progress
-                )
+                await asyncio.to_thread(functools.partial(
+                    local_speech.ensure_installed,
+                    spec,
+                    on_progress,
+                    cancel=cancel,
+                ))
             await self.emit(SpeechModelEvent(
                 spec=spec, state="loading", progress=1.0
             ))
@@ -701,6 +945,8 @@ class MeetingConnection:
             ))
         except asyncio.CancelledError:
             raise
+        except local_speech.LocalSpeechCancelled:
+            return
         except Exception as exc:  # noqa: BLE001 - surfaced over the wire
             logger.warning("local speech model %s failed: %s", spec, exc)
             await self.emit(SpeechModelEvent(
@@ -711,7 +957,7 @@ class MeetingConnection:
             ))
 
     async def _emit_speech_progress(self, spec: str, value: float) -> None:
-        if self.config.speech.stt != spec:
+        if self.ended or self.config.speech.stt != spec:
             return
         await self.emit(SpeechModelEvent(
             spec=spec, state="downloading", progress=value
@@ -755,36 +1001,34 @@ class MeetingConnection:
         language = self.config.language
         spoken_parts: list[str] = []
         record_id: str | None = None
+        # A reply keeps the time it started, so it sorts the same way live
+        # and in the saved history relative to the actions it took.
+        reply_ts = 0.0
         await self.emit(LiveActivityEvent(who="agent", active=True))
 
         async def on_text(chunk: str) -> None:
-            nonlocal record_id
+            nonlocal record_id, reply_ts
             if not chunk:
                 return
             spoken_parts.append(chunk)
             if record_id is None:
                 record_id = new_record_id()
+                reply_ts = time.time()
             record = self.records.upsert(TranscriptRecord(
                 record_id=record_id,
                 role="agent",
                 modality="text",
                 text="".join(spoken_parts),
                 final=False,
-                ts=time.time(),
+                ts=reply_ts,
                 language=language,
             ))
-            await self.emit(LiveTranscriptEvent(
-                record_id=record.record_id,
-                role="agent",
-                modality="text",
-                text=record.text,
-                final=False,
-                ts=record.ts,
-                language=record.language,
-            ))
+            await self._emit_record(record)
 
         try:
-            result = await self.agent.respond(user_text, on_text=on_text)
+            result = await self.agent.respond(
+                user_text, on_text=on_text, on_tool=self._on_agent_tool
+            )
         except asyncio.CancelledError:
             await self._finalize_partial(record_id, spoken_parts, language)
             await self.emit(LiveActivityEvent(
@@ -806,22 +1050,11 @@ class MeetingConnection:
                 modality="text",
                 text=final_text,
                 final=True,
-                ts=time.time(),
+                ts=reply_ts or time.time(),
                 language=language,
             ))
-            await self.emit(LiveTranscriptEvent(
-                record_id=record.record_id,
-                role="agent",
-                modality="text",
-                text=record.text,
-                final=True,
-                ts=record.ts,
-                language=record.language,
-            ))
-            # Client-side on-device voice speaks `say`; optional server TTS
-            # additionally streams PCM16 24 kHz voice_out frames.
-            await self.emit(SayEvent(text=final_text))
-            await self._speak(final_text, language)
+            await self._emit_record(record)
+            await self._deliver_voice(final_text, language)
         if result.error:
             await self._emit_error("agent", result.error)
         await self._emit_tool_events(result.tool_results)
@@ -837,33 +1070,85 @@ class MeetingConnection:
         text = "".join(parts).strip()
         if record_id is None or not text:
             return
+        existing = self.records.get(record_id)
         record = self.records.upsert(TranscriptRecord(
             record_id=record_id,
             role="agent",
             modality="text",
             text=text,
             final=True,
-            ts=time.time(),
+            ts=existing.ts if existing is not None else time.time(),
             language=language,  # type: ignore[arg-type]
+            interrupted=True,
         ))
-        await self.emit(LiveTranscriptEvent(
-            record_id=record.record_id,
-            role="agent",
-            modality="text",
-            text=record.text,
-            final=True,
-            ts=record.ts,
-            language=record.language,
-        ))
+        await self._emit_record(record)
 
-    async def _speak(self, text: str, language: str) -> None:
+    async def _deliver_voice(self, text: str, language: str) -> None:
+        """Voice one reply through exactly one playback path.
+
+        Server TTS audio goes out as ``voice_out`` frames. ``say`` asks the
+        client to speak the text with its on-device voice and is sent only
+        when the server produced no audio (``tts="off"`` or a failed
+        synthesis), so a client never plays the same reply twice.
+        """
         try:
             pcm = await self._tts.synthesize(text, language)
-        except Exception as exc:  # noqa: BLE001 - text reply already delivered
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - fall back to client voice
             await self._emit_error("tts", str(exc)[:200])
-            return
+            pcm = b""
         if pcm:
             await self._send_voice(pcm)
+            return
+        await self.emit(SayEvent(text=text))
+
+    async def _on_agent_tool(self, item: dict[str, Any]) -> None:
+        """Record each agent tool call as soon as it returns.
+
+        Recording per call (not per turn) keeps actions that already changed
+        the workspace even when the turn is interrupted afterwards.
+        """
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            return
+        result = item.get("result")
+        await self._record_action(
+            name,
+            item.get("arguments") if isinstance(item.get("arguments"), dict) else {},
+            result if isinstance(result, dict) else {},
+            source="agent",
+        )
+
+    async def _record_action(
+        self,
+        tool: str,
+        arguments: dict[str, Any],
+        result: dict[str, Any],
+        *,
+        source: str,
+    ) -> MeetingAction | None:
+        try:
+            ctx = self.coordinator.context
+            action = build_action(
+                tool,
+                arguments,
+                result,
+                source=source,  # type: ignore[arg-type]
+                project_id=ctx.project_id,
+                lane_id=ctx.lane_id,
+                known_labels=self._node_labels,
+            )
+            if action.node_id and action.label:
+                self._node_labels[action.node_id] = action.label
+            self._actions.append(action)
+            if self.journal is not None:
+                self.journal.write_action(action)
+            await self.emit(MeetingActionEvent(**action.event_fields()))
+            return action
+        except Exception:  # noqa: BLE001 - history never breaks a turn
+            logger.exception("failed to record meeting action")
+            return None
 
     async def _emit_tool_events(self, tool_results: list[dict[str, Any]]) -> None:
         for item in tool_results:
@@ -919,4 +1204,4 @@ class MeetingConnection:
                 logger.exception("failed to emit meeting tool event")
 
 
-__all__ = ["AUDIO_RATE", "MeetingConnection"]
+__all__ = ["AUDIO_RATE", "MeetingConnection", "engine_config_problems"]

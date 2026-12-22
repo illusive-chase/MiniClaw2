@@ -4,6 +4,10 @@ import {
   MEDIA_AUDIO_IN,
   MEDIA_VOICE_OUT,
   appendVoiceMessage,
+  buildMeetingTimeline,
+  meetingAudioUrl,
+  parseMeetingHistoryDetail,
+  parseMeetingHistoryList,
   createInitialMeetingState,
   decodeMediaFrame,
   downsampleToRate,
@@ -210,7 +214,8 @@ console.log("会议事件与 PCM 编解码回归通过");
     },
   });
   assert.equal(state.transcripts.length, 1);
-  assert.equal(state.transcripts[0].record_id, "local_u_1");
+  /* The bubble adopts the server record id so it matches the saved history. */
+  assert.equal(state.transcripts[0].record_id, "r_server");
   assert.equal(state.transcripts[0].status, "done");
   assert.equal(state.transcripts[0].text, "你好");
   assert.equal(state.transcripts[0].audio_url, "blob:voice-1");
@@ -257,3 +262,141 @@ console.log("会议事件与 PCM 编解码回归通过");
   assert.equal(view.getInt16(44, true), 0);
   assert.equal(view.getInt16(48, true), -1000);
 }
+
+/* Server-side voice records: transcribing -> error keeps the saved audio. */
+{
+  let state = createInitialMeetingState();
+  state = { ...state, meetingId: "m_9" };
+  state = reduceMeetingEvent(state, {
+    type: "live.transcript",
+    data: {
+      record_id: "r_v", role: "user", modality: "voice", text: "", final: false,
+      ts: 10, utterance_id: "u_9", status: "transcribing", audio: "r_v.wav", duration_ms: 800,
+    },
+  });
+  assert.equal(state.transcripts.length, 1);
+  assert.equal(state.transcripts[0].status, "transcribing");
+  assert.equal(state.transcripts[0].audio_url, meetingAudioUrl("m_9", "r_v.wav"));
+  assert.equal(state.transcripts[0].audio_duration_ms, 800);
+  state = reduceMeetingEvent(state, {
+    type: "live.transcript",
+    data: {
+      record_id: "r_v", role: "user", modality: "voice", text: "", final: true,
+      ts: 10, utterance_id: "u_9", status: "error", error: "没有识别出语音内容",
+      audio: "r_v.wav", duration_ms: 800,
+    },
+  });
+  assert.equal(state.transcripts.length, 1);
+  assert.equal(state.transcripts[0].status, "error");
+  assert.equal(state.transcripts[0].error, "没有识别出语音内容");
+  /* The error event that follows lands on the same bubble, not the error list. */
+  state = reduceMeetingEvent(state, {
+    type: "error",
+    data: { code: "audio", message: "没有识别出语音内容", utterance_id: "u_9" },
+  });
+  assert.deepEqual(state.errors, []);
+  assert.equal(state.transcripts.length, 1);
+
+  /* A local bubble keeps its object URL when the server reports the file. */
+  state = appendVoiceMessage(state, { utterance_id: "u_10", audio_url: "blob:x", duration_ms: 500 });
+  state = reduceMeetingEvent(state, {
+    type: "live.transcript",
+    data: {
+      record_id: "r_w", role: "user", modality: "voice", text: "", final: false,
+      ts: 11, utterance_id: "u_10", status: "transcribing", audio: "r_w.wav",
+    },
+  });
+  assert.equal(state.transcripts[1].audio_url, "blob:x");
+  assert.equal(state.transcripts[1].audio, "r_w.wav");
+  assert.equal(state.transcripts[1].status, "transcribing");
+}
+
+/* Agent actions: upserted by id, interleaved with records by time. */
+{
+  let state = createInitialMeetingState();
+  state = reduceMeetingEvent(state, {
+    type: "live.transcript",
+    data: { record_id: "r_1", role: "user", modality: "text", text: "建个草稿", final: true, ts: 1 },
+  });
+  state = reduceMeetingEvent(state, {
+    type: "live.transcript",
+    data: { record_id: "r_2", role: "agent", modality: "text", text: "好了", final: true, ts: 2 },
+  });
+  state = reduceMeetingEvent(state, {
+    type: "meeting.action",
+    data: {
+      action_id: "a_1", ts: 2.5, tool: "create_draft", source: "agent", mutating: true,
+      status: "ok", summary: "创建草稿「补测试」", detail: "写测试", node_id: "n_1",
+    },
+  });
+  state = reduceMeetingEvent(state, {
+    type: "meeting.action",
+    data: { action_id: "a_0", ts: 1.5, tool: "list_lanes", mutating: false, status: "ok", summary: "查看车道列表" },
+  });
+  state = reduceMeetingEvent(state, { type: "meeting.action", data: { tool: "x" } });
+  assert.equal(state.actions.length, 2);
+  const visible = buildMeetingTimeline(state.transcripts, state.actions);
+  assert.deepEqual(
+    visible.map((entry) => (entry.kind === "record" ? entry.record.record_id : entry.action.action_id)),
+    ["r_1", "r_2", "a_1"],
+  );
+  const all = buildMeetingTimeline(state.transcripts, state.actions, true);
+  assert.deepEqual(
+    all.map((entry) => (entry.kind === "record" ? entry.record.record_id : entry.action.action_id)),
+    ["r_1", "a_0", "r_2", "a_1"],
+  );
+
+  state = reduceMeetingEvent(state, {
+    type: "meeting.minutes",
+    data: { records: 2, actions: 2, meeting_id: "m_1", history: true, drafts_created: ["n_1"] },
+  });
+  assert.equal(state.phase, "ended");
+  /* The conversation stays in place after the meeting ends. */
+  assert.equal(state.transcripts.length, 2);
+  assert.equal(state.actions.length, 2);
+  assert.equal(state.minutes?.history, true);
+  assert.equal(state.minutes?.actions, 2);
+}
+
+/* History payloads: list and replay detail. */
+{
+  const list = parseMeetingHistoryList({
+    meetings: [
+      { meeting_id: "m_2", started_at: 20, updated_at: 30, status: "disconnected", record_count: 3 },
+      { started_at: 1 },
+    ],
+  });
+  assert.equal(list.length, 1);
+  assert.equal(list[0].status, "disconnected");
+  assert.equal(list[0].ended_at, null);
+  assert.deepEqual(parseMeetingHistoryList(null), []);
+
+  const detail = parseMeetingHistoryDetail({
+    meeting: { meeting_id: "m_2", started_at: 20, updated_at: 30, status: "ended" },
+    records: [
+      { record_id: "r_1", role: "user", modality: "voice", text: "", ts: 21,
+        status: "error", error: "转写失败：x", audio: "r_1.wav", duration_ms: 1200 },
+      { record_id: "r_2", role: "user", modality: "voice", text: "", ts: 22,
+        status: "transcribing", audio: "r_2.wav" },
+      { record_id: "r_3", role: "agent", modality: "text", text: "嗯", ts: 23, interrupted: true },
+    ],
+    actions: [
+      { action_id: "a_1", ts: 24, tool: "promote_draft", source: "panel", mutating: true,
+        status: "rejected", summary: "提升执行未通过", arguments: { node_id: "n" } },
+    ],
+  });
+  assert.ok(detail);
+  assert.equal(detail.transcripts.length, 3);
+  assert.equal(detail.transcripts[0].audio_url, "/meeting/history/m_2/audio/r_1.wav");
+  assert.equal(detail.transcripts[0].error, "转写失败：x");
+  assert.equal(detail.transcripts[0].audio_duration_ms, 1200);
+  /* Still "transcribing" when the meeting closed: shown as unfinished. */
+  assert.equal(detail.transcripts[1].status, "error");
+  assert.equal(detail.transcripts[1].error, "会议结束时还没有转写完成");
+  assert.equal(detail.transcripts[2].interrupted, true);
+  assert.equal(detail.actions[0].source, "panel");
+  assert.equal(detail.actions[0].status, "rejected");
+  assert.equal(parseMeetingHistoryDetail({ records: [] }), null);
+}
+
+console.log("会议历史与操作记录回归通过");

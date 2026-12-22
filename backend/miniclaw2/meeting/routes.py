@@ -12,12 +12,14 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import contextspace as cs
 from ..domain import Node, NodeState
 from .audio import local_speech
 from .config import MeetingConfig
+from .history import MeetingHistoryStore
 from .launcher import (
     MeetingServerLauncher,
     default_workspace_url,
@@ -231,6 +233,40 @@ def install_meeting_routes(
             ),
             "models_root": str(local_speech.models_root()),
         }
+
+    def history_store() -> MeetingHistoryStore:
+        return MeetingHistoryStore.for_store(registry.store.root)
+
+    @app.get("/meeting/history")
+    def meeting_history(limit: int = 100) -> dict[str, Any]:
+        """Past and live meetings on this host, newest first."""
+        bounded = max(1, min(int(limit), 500))
+        return {
+            "meetings": [
+                meta.model_dump() for meta in history_store().list(limit=bounded)
+            ]
+        }
+
+    @app.get("/meeting/history/{meeting_id}")
+    def meeting_history_detail(meeting_id: str) -> dict[str, Any]:
+        """One meeting's transcript records and agent actions, for replay."""
+        loaded = history_store().load(meeting_id)
+        if loaded is None:
+            raise HTTPException(404, "meeting not found")
+        return loaded
+
+    @app.get("/meeting/history/{meeting_id}/audio/{name}")
+    def meeting_history_audio(meeting_id: str, name: str) -> FileResponse:
+        path = history_store().audio_path(meeting_id, name)
+        if path is None:
+            raise HTTPException(404, "recording not found")
+        return FileResponse(path, media_type="audio/wav")
+
+    @app.delete("/meeting/history/{meeting_id}", status_code=204)
+    def meeting_history_delete(meeting_id: str) -> None:
+        if not history_store().delete(meeting_id):
+            raise HTTPException(404, "meeting not found")
+        return None
 
     @app.get("/meeting/projects", response_model=list[ProjectInfo])
     def global_meeting_projects() -> list[ProjectInfo]:

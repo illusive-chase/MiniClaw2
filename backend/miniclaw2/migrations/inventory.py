@@ -19,6 +19,8 @@ EXCLUDED_ROOTS = {
     ".runtime-owner.json", ".update-exit-pending", "workspaces",
     "feishu.local.json", "feishu", "wecom.local.json", "remote_answers.local.json",
     "meeting.local.json",
+    # Host-local meeting history: transcripts, recordings, agent actions.
+    "meetings",
     "codex_env.local.json", "agy_env.local.json",
     # Derived per-host caches (code-reading index); rebuilt on demand.
     "cache",
@@ -30,7 +32,7 @@ IGNORED_PATTERNS = [
     ".update-exit-pending", ".runtime-owner.json", "*.tmp",
     "projects/*/hosts/*/local.json", "workspaces/",
     "/feishu.local.json", "/feishu/", "/wecom.local.json", "/remote_answers.local.json",
-    "/meeting.local.json",
+    "/meeting.local.json", "/meetings/",
     "/codex_env.local.json", "/agy_env.local.json", "/cache/", "/.sync-local/", "/daemon/",
     *[f"/{relative}" for relative in sorted(LEGACY_LOCAL_FILES)],
 ]

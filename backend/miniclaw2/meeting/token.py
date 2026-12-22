@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 
 class TokenError(ValueError):
@@ -109,3 +110,25 @@ def issue_token(
         ),
         exp,
     )
+
+
+def instance_fingerprint(
+    secret: str,
+    *,
+    store_root: Path | str | None,
+    workspace_url: str | None,
+) -> str:
+    """Identify one meeting-server configuration without revealing the secret.
+
+    The main app and the meeting process both derive this from the join
+    secret, the store root and the main app's base URL. ``/health`` reports it
+    so a launcher can tell its own server from another MiniClaw2 instance or a
+    stale process that happens to hold the same port.
+    """
+    root = ""
+    if store_root:
+        root = str(Path(store_root).expanduser().resolve())
+    url = (workspace_url or "").rstrip("/")
+    payload = f"miniclaw2-meeting-instance|{root}|{url}".encode("utf-8")
+    key = (secret or "").encode("utf-8")
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()[:32]

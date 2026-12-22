@@ -4,8 +4,14 @@ The meeting server is a separate process bound to ``127.0.0.1:8765`` by
 default (never the human's ``5173``/``8000``). When the UI asks for a meeting
 token and nothing healthy answers there, the main app spawns
 ``python -m miniclaw2.meeting`` and waits for ``/health``. The child is owned
-by this object and stopped on shutdown; a server that was already running is
-used as-is and never killed.
+by this object and stopped on shutdown.
+
+``/health`` reports an instance fingerprint derived from the join secret, the
+store root and the main app's URL. A server that was already running is
+reused only when that fingerprint matches; a foreign process on the port
+(another MiniClaw2 instance, a stale meeting server) is reported as a
+conflict and never killed. Only a child this launcher spawned itself is
+restarted when its configuration went stale.
 """
 
 from __future__ import annotations
@@ -18,8 +24,12 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
+
+from .local_config import ensure_join_secret
+from .token import instance_fingerprint
 
 LOOPBACK_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -88,15 +98,24 @@ def meeting_runtime_available() -> bool:
     return ok
 
 
-def _healthy(base_url: str) -> bool:
+class MeetingServerConflict(RuntimeError):
+    """The meeting port is held by a server this app must not use or kill."""
+
+
+def _probe(base_url: str) -> dict[str, Any] | None:
+    """The ``/health`` payload when a meeting server answers, else ``None``."""
     try:
         with _PROXY_FREE.open(f"{base_url}/health", timeout=_HEALTH_TIMEOUT) as res:
             if getattr(res, "status", 200) != 200:
-                return False
+                return None
             payload = json.loads(res.read(4096).decode("utf-8"))
-            return payload.get("ok") is True and payload.get("protocol") == "openskydive-v1"
     except (OSError, URLError, ValueError, TimeoutError):
-        return False
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("ok") is not True or payload.get("protocol") != "openskydive-v1":
+        return None
+    return payload
 
 
 class MeetingServerLauncher:
@@ -127,15 +146,39 @@ class MeetingServerLauncher:
         return f"ws://{self.host}:{self.port}/v1/session"
 
     def ensure_running(self, *, workspace_url: str | None = None) -> str:
-        """Return the base URL, spawning the meeting server if needed."""
+        """Return the base URL, spawning the meeting server if needed.
+
+        Raises :class:`MeetingServerConflict` when a meeting server that does
+        not belong to this app (different join secret, store or main-app URL)
+        already holds the port.
+        """
+        workspace = (workspace_url or default_workspace_url()).rstrip("/")
+        expected = instance_fingerprint(
+            ensure_join_secret(self.store_root),
+            store_root=self.store_root,
+            workspace_url=workspace,
+        )
         with self._lock:
-            if _healthy(self.base_url):
-                return self.base_url
-            if self._proc is None or self._proc.poll() is not None:
-                self._spawn(workspace_url or default_workspace_url())
+            payload = _probe(self.base_url)
+            if payload is not None:
+                if payload.get("instance") == expected:
+                    return self.base_url
+                if not self._owns_live_child():
+                    raise MeetingServerConflict(
+                        f"port {self.port} on {self.host} is held by another "
+                        "meeting server (different MiniClaw2 instance, store "
+                        "or stale process); stop it or set "
+                        "MINICLAW_MEETING_PORT to a free port"
+                    )
+                # Our own child, started with a configuration that no longer
+                # matches (rotated join secret or a new main-app URL).
+                self.stop()
+            if not self._owns_live_child():
+                self._spawn(workspace)
             deadline = time.monotonic() + _START_TIMEOUT
             while time.monotonic() < deadline:
-                if _healthy(self.base_url):
+                payload = _probe(self.base_url)
+                if payload is not None and payload.get("instance") == expected:
                     return self.base_url
                 if self._proc is not None and self._proc.poll() is not None:
                     break
@@ -149,6 +192,9 @@ class MeetingServerLauncher:
             raise RuntimeError(
                 f"meeting server did not become healthy at {self.base_url}{detail}"
             )
+
+    def _owns_live_child(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
 
     def _spawn(self, workspace_url: str) -> None:
         try:
@@ -208,6 +254,7 @@ class MeetingServerLauncher:
 
 
 __all__ = [
+    "MeetingServerConflict",
     "MeetingServerLauncher",
     "default_workspace_url",
     "meeting_host",

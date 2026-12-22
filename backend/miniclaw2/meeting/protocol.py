@@ -83,9 +83,17 @@ class _Message(BaseModel):
 
 
 class SessionCreateMessage(_Message):
+    """Opens the session; ``stt`` is the client's initial speech-to-text pick.
+
+    Carrying the initial STT here (rather than in a follow-up
+    ``meeting.config_update``) lets the server prepare only the model the
+    user selected, never the default one first.
+    """
+
     type: Literal["session.create"] = "session.create"
     client: str = Field(default="", max_length=128)
     capabilities: list[str] = Field(default_factory=list)
+    stt: str | None = Field(default=None, max_length=128)
 
 
 class InputTextAppendMessage(_Message):
@@ -197,9 +205,21 @@ class LiveTranscriptEvent(_Message):
     ts: float
     language: Language = "zh"
     utterance_id: str = ""
+    # Voice recordings: transcription state, kept even when it fails.
+    status: Literal["transcribing", "done", "error"] | None = None
+    error: str = ""
+    audio: str = ""
+    duration_ms: int = 0
+    interrupted: bool = False
 
 
 class SayEvent(_Message):
+    """Asks the client to voice ``text`` itself.
+
+    Sent only when the server produced no ``voice_out`` audio for the reply
+    (``tts="off"`` or a failed synthesis), so each reply has one playback path.
+    """
+
     type: Literal["say"] = "say"
     text: str
 
@@ -265,6 +285,31 @@ class PromoteResultEvent(_Message):
     message: str = ""
 
 
+class MeetingActionEvent(_Message):
+    """One tool call made in the meeting (agent tool or panel click).
+
+    Persisted to the meeting history; ``mutating`` marks calls that changed
+    workspace state or the meeting's project/lane, which the panel shows
+    inline in the conversation.
+    """
+
+    type: Literal["meeting.action"] = "meeting.action"
+    action_id: str
+    ts: float
+    tool: str
+    source: Literal["agent", "panel"] = "agent"
+    mutating: bool = True
+    status: Literal["ok", "pending", "rejected", "error"] = "ok"
+    summary: str = ""
+    detail: str = ""
+    node_id: str = ""
+    label: str = ""
+    code: str = ""
+    message: str = ""
+    project_id: str = ""
+    lane_id: str = ""
+
+
 class GatePendingEvent(_Message):
     type: Literal["gate.pending"] = "gate.pending"
     gate_id: str
@@ -296,6 +341,9 @@ class MeetingMinutesEvent(_Message):
     drafts_created: list[str] = Field(default_factory=list)
     gates_open: int = 0
     records: int = 0
+    actions: int = 0
+    meeting_id: str = ""
+    history: bool = False
 
 
 ServerEvent = Annotated[
@@ -313,6 +361,7 @@ ServerEvent = Annotated[
         DraftUpdatedEvent,
         DraftDeletedEvent,
         PromoteResultEvent,
+        MeetingActionEvent,
         GatePendingEvent,
         MeetingConfigEvent,
         SpeechModelEvent,

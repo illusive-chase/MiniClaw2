@@ -41,6 +41,10 @@ class LocalSpeechError(RuntimeError):
         self.detail = detail or message
 
 
+class LocalSpeechCancelled(LocalSpeechError):
+    """An install was cancelled because its model is no longer wanted."""
+
+
 @dataclass(frozen=True)
 class LocalModel:
     folder: str
@@ -252,6 +256,12 @@ def catalog(*, runtime: bool | None = None) -> list[dict[str, Any]]:
 
 
 _install_lock = threading.Lock()
+_LOCK_POLL_SECONDS = 0.2
+
+
+def _check_cancel(cancel: threading.Event | None, spec: str) -> None:
+    if cancel is not None and cancel.is_set():
+        raise LocalSpeechCancelled(f"install of {spec} was cancelled")
 
 
 def install(
@@ -259,12 +269,16 @@ def install(
     progress: Callable[[float], None] = lambda _: None,
     *,
     http: Any | None = None,
+    cancel: threading.Event | None = None,
 ) -> Path:
     """Download a model, verifying every file's size and SHA-256.
 
     A file appears under its final name only after its hash matched, so a
-    stopped download never looks installed.
+    stopped download never looks installed. Setting ``cancel`` stops the
+    download at the next chunk boundary with :class:`LocalSpeechCancelled`
+    and discards the partial file.
     """
+    _check_cancel(cancel, spec)
     model = MODELS[spec]
     folder = model_dir(spec)
     try:
@@ -307,6 +321,7 @@ def install(
                 try:
                     with os.fdopen(fd, "wb") as handle:
                         for chunk in chunks:
+                            _check_cancel(cancel, spec)
                             got += len(chunk)
                             if got > size:
                                 return False
@@ -337,6 +352,8 @@ def install(
                     ) as response:
                         response.raise_for_status()
                         ok = save(response.iter_bytes(CHUNK))
+            except LocalSpeechCancelled:
+                raise
             except Exception as exc:  # noqa: BLE001 - surfaced to the user
                 raise LocalSpeechError(
                     f"download failed for {name} ({type(exc).__name__}): {exc}"
@@ -353,8 +370,18 @@ def install(
 
 
 def ensure_installed(
-    spec: str, progress: Callable[[float], None] = lambda _: None
+    spec: str,
+    progress: Callable[[float], None] = lambda _: None,
+    *,
+    cancel: threading.Event | None = None,
 ) -> Path:
+    """Install ``spec`` unless it is already present.
+
+    Only one model downloads at a time. A caller waiting for another
+    model's download, or running its own, gives up as soon as ``cancel`` is
+    set, so a superseded selection neither keeps downloading nor holds the
+    install lock against the model that replaced it.
+    """
     if spec not in MODELS:
         raise LocalSpeechError(f"unknown local speech model: {spec!r}")
     if installed(spec):
@@ -362,9 +389,16 @@ def ensure_installed(
     if not runtime_available():
         why = problem(spec)
         raise LocalSpeechError(why or "on-device speech runtime is not installed")
-    with _install_lock:
+    if cancel is None:
+        _install_lock.acquire()
+    else:
+        while not _install_lock.acquire(timeout=_LOCK_POLL_SECONDS):
+            _check_cancel(cancel, spec)
+    try:
         if not installed(spec):
-            install(spec, progress)
+            install(spec, progress, cancel=cancel)
+    finally:
+        _install_lock.release()
     return model_dir(spec)
 
 

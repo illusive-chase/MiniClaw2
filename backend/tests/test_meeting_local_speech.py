@@ -97,6 +97,74 @@ class LocalSpeechCatalogTests(unittest.TestCase):
                 local_speech.install("tiny:v1", http=bad)
             self.assertFalse((folder / "weights.bin").exists())
 
+    def _tiny_model(self, data: bytes) -> LocalModel:
+        return LocalModel(
+            "tiny-folder",
+            "acme/tiny",
+            "rev123",
+            {"weights.bin": (
+                "onnx/weights.bin", len(data), hashlib.sha256(data).hexdigest()
+            )},
+            "whisper",
+            "quantized",
+        )
+
+    def test_cancel_stops_a_download_mid_stream_and_leaves_no_file(self) -> None:
+        import threading
+
+        data = b"x" * 64
+        cancel = threading.Event()
+        chunks_read: list[int] = []
+
+        class _CancellingResponse(_Response):
+            def iter_bytes(self, size: int = 0):
+                for index in range(0, len(self.data), 8):
+                    chunks_read.append(index)
+                    if index == 16:
+                        cancel.set()  # the selection changed mid-download
+                    yield self.data[index:index + 8]
+
+        class _CancellingClient(_Client):
+            def stream(self, method: str, url: str) -> _Response:
+                return _CancellingResponse(self.data)
+
+        with tempfile.TemporaryDirectory() as raw, mock.patch.dict(
+            os.environ, {"MINICLAW_MEETING_MODELS_DIR": raw}
+        ), mock.patch.dict(local_speech.MODELS, {"tiny:v1": self._tiny_model(data)}):
+            with self.assertRaises(local_speech.LocalSpeechCancelled):
+                local_speech.install(
+                    "tiny:v1", http=_CancellingClient(data), cancel=cancel
+                )
+            # Stopped at the next chunk instead of reading the whole body.
+            self.assertLess(len(chunks_read), len(data) // 8)
+            folder = Path(raw) / "tiny-folder"
+            self.assertEqual(list(folder.iterdir()), [])
+            self.assertFalse(local_speech.installed("tiny:v1"))
+
+    def test_cancel_releases_a_caller_waiting_for_the_install_lock(self) -> None:
+        import threading
+
+        data = b"tiny"
+        cancel = threading.Event()
+        cancel.set()
+        with tempfile.TemporaryDirectory() as raw, mock.patch.dict(
+            os.environ, {"MINICLAW_MEETING_MODELS_DIR": raw}
+        ), mock.patch.dict(
+            local_speech.MODELS, {"tiny:v1": self._tiny_model(data)}
+        ), mock.patch.object(
+            local_speech, "runtime_available", return_value=True
+        ), mock.patch.object(
+            local_speech, "install",
+            side_effect=AssertionError("must not download"),
+        ):
+            # Another model's download holds the lock.
+            self.assertTrue(local_speech._install_lock.acquire(timeout=1))  # noqa: SLF001
+            try:
+                with self.assertRaises(local_speech.LocalSpeechCancelled):
+                    local_speech.ensure_installed("tiny:v1", cancel=cancel)
+            finally:
+                local_speech._install_lock.release()  # noqa: SLF001
+
     def test_unknown_local_model_is_rejected(self) -> None:
         self.assertFalse(local_speech.is_local("unknown:model"))
         self.assertIsNotNone(local_speech.problem("unknown:model"))

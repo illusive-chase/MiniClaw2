@@ -101,11 +101,70 @@ export type MeetingTranscriptItem = {
   language: string;
   /** Client-chosen id of a recorded voice message; echoed by the server. */
   utterance_id?: string;
-  /** Object URL of the recorded audio so the user can replay the message. */
+  /** Playable URL of the recording: a local object URL while live, or the
+   *  saved recording on this host (`/meeting/history/<id>/audio/<file>`). */
   audio_url?: string;
+  /** File name of the recording saved in the meeting history. */
+  audio?: string;
   audio_duration_ms?: number;
   status?: MeetingVoiceStatus;
   error?: string;
+  /** An agent reply cut short by an interrupt. */
+  interrupted?: boolean;
+};
+
+export type MeetingActionStatus = "ok" | "pending" | "rejected" | "error";
+
+/** One tool call made in the meeting: by the agent, or a panel click. */
+export type MeetingActionItem = {
+  action_id: string;
+  ts: number;
+  tool: string;
+  source: "agent" | "panel";
+  mutating: boolean;
+  status: MeetingActionStatus;
+  summary: string;
+  detail: string;
+  node_id: string;
+  label: string;
+  code: string;
+  message: string;
+  project_id: string;
+  lane_id: string;
+};
+
+export type MeetingTimelineEntry =
+  | { kind: "record"; ts: number; record: MeetingTranscriptItem }
+  | { kind: "action"; ts: number; action: MeetingActionItem };
+
+export type MeetingHistoryStatus = "live" | "ended" | "disconnected";
+
+export type MeetingHistorySummary = {
+  meeting_id: string;
+  started_at: number;
+  updated_at: number;
+  ended_at: number | null;
+  status: MeetingHistoryStatus;
+  title: string;
+  project_id: string;
+  project_name: string;
+  lane_id: string;
+  lane_title: string;
+  provider: string;
+  model_preset_id: string;
+  stt: string;
+  language: string;
+  record_count: number;
+  voice_count: number;
+  voice_error_count: number;
+  action_count: number;
+  change_count: number;
+};
+
+export type MeetingHistoryDetail = {
+  meeting: MeetingHistorySummary;
+  transcripts: MeetingTranscriptItem[];
+  actions: MeetingActionItem[];
 };
 
 export type MeetingDraftItem = {
@@ -124,6 +183,10 @@ export type MeetingMinutes = {
   drafts_created: string[];
   gates_open: number;
   records: number;
+  actions: number;
+  meeting_id: string;
+  /** Whether the meeting was saved to this host's meeting history. */
+  history: boolean;
 };
 
 export type SpeechModelStatus = {
@@ -144,6 +207,7 @@ export type MeetingState = {
   voiceLocal: boolean;
   activity: { who: MeetingRole; active: boolean; interrupted: boolean };
   transcripts: MeetingTranscriptItem[];
+  actions: MeetingActionItem[];
   drafts: MeetingDraftItem[];
   lane: { lane_id: string; title: string; mode: "manual" | "auto" } | null;
   workspace: MeetingWorkspaceContext | null;
@@ -165,6 +229,7 @@ export function createInitialMeetingState(): MeetingState {
     voiceLocal: true,
     activity: { who: "agent", active: false, interrupted: false },
     transcripts: [],
+    actions: [],
     drafts: [],
     lane: null,
     workspace: null,
@@ -492,24 +557,38 @@ export function reduceMeetingEvent(state: MeetingState, event: MeetingEnvelope):
       const role: MeetingRole = data.role === "agent" ? "agent" : "user";
       const modality: MeetingModality = data.modality === "voice" ? "voice" : "text";
       const final = bool(data.final, false);
-      const apply = (current: MeetingTranscriptItem | undefined): MeetingTranscriptItem => ({
-        record_id: current?.record_id ?? recordId,
-        role: current?.role ?? role,
-        modality: current?.modality ?? modality,
-        text: str(data.text, current?.text ?? ""),
-        final: bool(data.final, current?.final ?? false),
-        ts: num(data.ts, current?.ts ?? 0),
-        language: str(data.language, current?.language ?? state.language),
-        utterance_id: current?.utterance_id ?? (utteranceId || undefined),
-        audio_url: current?.audio_url,
-        audio_duration_ms: current?.audio_duration_ms,
-        status: current?.status === "error"
-          ? "error"
-          : final || !utteranceId
-            ? (modality === "voice" ? "done" : current?.status)
-            : current?.status,
-        error: current?.error,
-      });
+      const wireStatus = voiceStatus(data.status);
+      const audio = str(data.audio);
+      const apply = (current: MeetingTranscriptItem | undefined): MeetingTranscriptItem => {
+        /* A local error (e.g. the server's error event arrived first) is
+           only replaced by an explicit status from the server. */
+        const status: MeetingVoiceStatus | undefined = wireStatus
+          ?? (current?.status === "error"
+            ? "error"
+            : final || !utteranceId
+              ? (modality === "voice" ? "done" : current?.status)
+              : current?.status);
+        const durationMs = num(data.duration_ms, 0);
+        return {
+          /* Adopt the server's record id so later updates and the saved
+             history line up with this bubble. */
+          record_id: recordId || current?.record_id || "",
+          role: current?.role ?? role,
+          modality: current?.modality ?? modality,
+          text: str(data.text, current?.text ?? ""),
+          final: bool(data.final, current?.final ?? false),
+          ts: current?.ts ?? num(data.ts, 0),
+          language: str(data.language, current?.language ?? state.language),
+          utterance_id: current?.utterance_id ?? (utteranceId || undefined),
+          audio_url: current?.audio_url
+            ?? (audio && state.meetingId ? meetingAudioUrl(state.meetingId, audio) : undefined),
+          audio: audio || current?.audio,
+          audio_duration_ms: current?.audio_duration_ms ?? (durationMs || undefined),
+          status,
+          error: str(data.error) || (status === "error" ? current?.error : undefined) || undefined,
+          interrupted: bool(data.interrupted, current?.interrupted ?? false) || undefined,
+        };
+      };
       if (utteranceId) {
         const index = state.transcripts.findIndex((item) => item.utterance_id === utteranceId);
         if (index >= 0) {
@@ -523,6 +602,17 @@ export function reduceMeetingEvent(state: MeetingState, event: MeetingEnvelope):
         ...state,
         transcripts: upsertById(state.transcripts, "record_id", recordId, apply),
       };
+    }
+    case "meeting.action": {
+      const action = parseMeetingAction(data);
+      if (!action) return state;
+      const index = state.actions.findIndex((item) => item.action_id === action.action_id);
+      if (index >= 0) {
+        const next = state.actions.slice();
+        next[index] = action;
+        return { ...state, actions: next };
+      }
+      return { ...state, actions: [...state.actions, action] };
     }
     case "say": {
       const text = str(data.text);
@@ -588,6 +678,9 @@ export function reduceMeetingEvent(state: MeetingState, event: MeetingEnvelope):
           drafts_created: strList(data.drafts_created),
           gates_open: num(data.gates_open),
           records: num(data.records),
+          actions: num(data.actions),
+          meeting_id: str(data.meeting_id, state.meetingId),
+          history: bool(data.history),
         },
       };
     case "speech.model":
@@ -665,6 +758,144 @@ export function reduceMeetingEvent(state: MeetingState, event: MeetingEnvelope):
     default:
       return state;
   }
+}
+
+function voiceStatus(value: unknown): MeetingVoiceStatus | undefined {
+  return value === "transcribing" || value === "done" || value === "error"
+    ? value
+    : undefined;
+}
+
+/** URL of a recording saved in this host's meeting history. */
+export function meetingAudioUrl(meetingId: string, audio: string): string {
+  return `/meeting/history/${encodeURIComponent(meetingId)}/audio/${encodeURIComponent(audio)}`;
+}
+
+const ACTION_STATUSES: MeetingActionStatus[] = ["ok", "pending", "rejected", "error"];
+
+export function parseMeetingAction(value: unknown): MeetingActionItem | null {
+  const data = asRecord(value);
+  const actionId = str(data.action_id);
+  const tool = str(data.tool);
+  if (!actionId || !tool) return null;
+  const status = ACTION_STATUSES.includes(data.status as MeetingActionStatus)
+    ? (data.status as MeetingActionStatus)
+    : "ok";
+  return {
+    action_id: actionId,
+    ts: num(data.ts),
+    tool,
+    source: data.source === "panel" ? "panel" : "agent",
+    mutating: bool(data.mutating, true),
+    status,
+    summary: str(data.summary, tool),
+    detail: str(data.detail),
+    node_id: str(data.node_id),
+    label: str(data.label),
+    code: str(data.code),
+    message: str(data.message),
+    project_id: str(data.project_id),
+    lane_id: str(data.lane_id),
+  };
+}
+
+/** Records and actions interleaved by time; read-only lookups only when
+ *  `includeReadOnly` is set (the panel hides them by default). */
+export function buildMeetingTimeline(
+  transcripts: MeetingTranscriptItem[],
+  actions: MeetingActionItem[],
+  includeReadOnly = false,
+): MeetingTimelineEntry[] {
+  const entries: Array<MeetingTimelineEntry & { order: number }> = [];
+  transcripts.forEach((record, order) => {
+    entries.push({ kind: "record", ts: record.ts, record, order });
+  });
+  actions.forEach((action, order) => {
+    if (!action.mutating && !includeReadOnly) return;
+    entries.push({ kind: "action", ts: action.ts, action, order: transcripts.length + order });
+  });
+  entries.sort((a, b) => (a.ts - b.ts) || (a.order - b.order));
+  return entries.map(({ order: _order, ...entry }) => entry as MeetingTimelineEntry);
+}
+
+function parseHistorySummary(value: unknown): MeetingHistorySummary | null {
+  const data = asRecord(value);
+  const meetingId = str(data.meeting_id);
+  if (!meetingId) return null;
+  const status: MeetingHistoryStatus =
+    data.status === "ended" || data.status === "disconnected" ? data.status : "live";
+  return {
+    meeting_id: meetingId,
+    started_at: num(data.started_at),
+    updated_at: num(data.updated_at),
+    ended_at: typeof data.ended_at === "number" ? data.ended_at : null,
+    status,
+    title: str(data.title),
+    project_id: str(data.project_id),
+    project_name: str(data.project_name),
+    lane_id: str(data.lane_id),
+    lane_title: str(data.lane_title),
+    provider: str(data.provider),
+    model_preset_id: str(data.model_preset_id),
+    stt: str(data.stt),
+    language: str(data.language, "zh"),
+    record_count: num(data.record_count),
+    voice_count: num(data.voice_count),
+    voice_error_count: num(data.voice_error_count),
+    action_count: num(data.action_count),
+    change_count: num(data.change_count),
+  };
+}
+
+export function parseMeetingHistoryList(value: unknown): MeetingHistorySummary[] {
+  const list = asRecord(value).meetings;
+  if (!Array.isArray(list)) return [];
+  return list
+    .map(parseHistorySummary)
+    .filter((item): item is MeetingHistorySummary => item !== null);
+}
+
+/** Convert a saved meeting (`GET /meeting/history/<id>`) for replay. */
+export function parseMeetingHistoryDetail(value: unknown): MeetingHistoryDetail | null {
+  const data = asRecord(value);
+  const meeting = parseHistorySummary(data.meeting);
+  if (!meeting) return null;
+  const records = Array.isArray(data.records) ? data.records : [];
+  const transcripts: MeetingTranscriptItem[] = [];
+  for (const raw of records) {
+    const record = asRecord(raw);
+    const recordId = str(record.record_id);
+    if (!recordId) continue;
+    const modality: MeetingModality = record.modality === "voice" ? "voice" : "text";
+    const audio = str(record.audio);
+    let status = voiceStatus(record.status);
+    let error = str(record.error);
+    /* A recording still "transcribing" in a closed meeting never finished. */
+    if (modality === "voice" && status === "transcribing" && meeting.status !== "live") {
+      status = "error";
+      error = error || "会议结束时还没有转写完成";
+    }
+    transcripts.push({
+      record_id: recordId,
+      role: record.role === "agent" ? "agent" : "user",
+      modality,
+      text: str(record.text),
+      final: bool(record.final, true),
+      ts: num(record.ts),
+      language: str(record.language, meeting.language),
+      utterance_id: str(record.utterance_id) || undefined,
+      audio: audio || undefined,
+      audio_url: audio ? meetingAudioUrl(meeting.meeting_id, audio) : undefined,
+      audio_duration_ms: num(record.duration_ms) || undefined,
+      status,
+      error: error || undefined,
+      interrupted: bool(record.interrupted) || undefined,
+    });
+  }
+  const actions = (Array.isArray(data.actions) ? data.actions : [])
+    .map(parseMeetingAction)
+    .filter((item): item is MeetingActionItem => item !== null);
+  return { meeting, transcripts, actions };
 }
 
 export function formatSpeechProgress(model: SpeechModelStatus | null): string {

@@ -70,6 +70,25 @@ class HealthAndHttpTests(unittest.TestCase):
         )
         self.assertEqual(bad.status_code, 400)
 
+    def test_patch_rejects_engines_that_cannot_be_built(self) -> None:
+        # No injected stt/tts: the server builds engines from the config.
+        config = MeetingConfig(speech={"stt": "fake:你好", "tts": "off"})
+        client = TestClient(create_meeting_app(
+            "secret", config=config, backend=FakeAgentBackend()
+        ))
+        headers = {"Authorization": f"Bearer {_token()}"}
+        for body in ({"stt": "nope:x"}, {"tts": "nope:y"}):
+            res = client.patch("/meetings/m1", json=body, headers=headers)
+            self.assertEqual(res.status_code, 400, res.text)
+        current = client.get("/meetings/m1", headers=headers)
+        self.assertEqual(current.status_code, 200)
+        patched = client.patch(
+            "/meetings/m1", json={"tts": "mock"}, headers=headers
+        )
+        self.assertEqual(patched.status_code, 200, patched.text)
+        self.assertEqual(patched.json()["config"]["speech"]["tts"], "mock")
+        self.assertEqual(patched.json()["config"]["speech"]["stt"], "fake:你好")
+
     def test_offer_and_ice_endpoints_are_gone(self) -> None:
         client = _app()
         token = _token()
@@ -177,7 +196,9 @@ class WebSocketSessionTests(unittest.TestCase):
                 and event["data"]["role"] == "user"
             ]
             self.assertEqual(user[0]["data"]["modality"], "voice")
-            self.assertEqual(user[0]["data"]["text"], "语音输入")
+            self.assertEqual(user[0]["data"]["status"], "transcribing")
+            self.assertEqual(user[-1]["data"]["text"], "语音输入")
+            self.assertEqual(user[-1]["data"]["status"], "done")
             self.assertEqual(len(stt.calls), 1)
             self.assertEqual(tts.spoken, ["第一轮回复。", "第二轮回复。"])
 
@@ -260,6 +281,27 @@ class WebSocketSessionTests(unittest.TestCase):
         res = client.post("/meetings/m1/end", headers=headers)
         self.assertEqual(res.status_code, 200)
         self.assertTrue(res.json()["ok"])
+
+    def test_end_endpoint_closes_the_live_websocket(self) -> None:
+        backend = FakeAgentBackend(script=["好的。"])
+        client = _app(backend=backend, stt=FakeSTT("你好"), tts=OffTTS())
+        token = _token()
+        headers = {"Authorization": f"Bearer {token}"}
+        with client.websocket_connect(f"/v1/session?meeting_token={token}") as ws:
+            ws.send_json({"type": "session.create", "data": {}})
+            ws.receive_json()  # session.created
+            ws.receive_json()  # live.state
+            ws.receive_json()  # workspace.context
+            res = client.post("/meetings/m1/end", headers=headers)
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()["status"], "ended")
+            # The server closes the socket instead of leaving the client
+            # attached until its next frame.
+            message = ws.receive()
+            self.assertEqual(message["type"], "websocket.close")
+            self.assertEqual(message["code"], 4410)
+        self.assertEqual(backend.calls, [])
+        self.assertEqual(client.get("/meetings/m1", headers=headers).status_code, 410)
 
 
 if __name__ == "__main__":
