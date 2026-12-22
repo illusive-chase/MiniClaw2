@@ -1,14 +1,11 @@
 import { useEffect, useState } from "react";
 import {
-  createModelPreset,
   applySelfUpdate,
   ApiError,
   checkSyncRemote,
   checkSelfUpdate,
   getSelfUpdate,
-  deleteModelPreset,
   getGlobalState,
-  replaceModelPreset,
   setupSync,
   syncNow,
   updateCodeReviewSettings,
@@ -19,6 +16,7 @@ import { canApplyUpdate } from "../selfUpdate";
 import { storageGuidance, type StorageFailure } from "../storageMaintenance";
 import { StorageGuidanceBody } from "./StorageGuidanceBody";
 import { ModalShell } from "./ModalShell";
+import { ModelPresetsSection } from "./ModelPresetsSection";
 import { RemoteAnswersSection } from "./RemoteAnswersSection";
 import { EnvWrapperSection } from "./EnvWrapperSection";
 import { HostProfileSection, SyncLocalSettingsFields } from "./HostProfileSection";
@@ -29,7 +27,6 @@ import type {
   CodeReviewSettings,
   GlobalDefaults,
   GlobalState,
-  ModelPreset,
   SelfUpdateApplyResult,
   SelfUpdateState,
   SyncLocalSettings,
@@ -49,18 +46,6 @@ type Props = {
   onHostChanged?: () => void;
 };
 
-const EMPTY_PRESET: ModelPreset = {
-  id: "",
-  label: "",
-  provider: "codex",
-  model: "",
-  description: "",
-  model_provider: null,
-  service_tier: null,
-  reasoning_effort: null,
-  status: "active",
-};
-
 export function GlobalSettingsModal({
   open, state, onClose, onChanged, syncSettings, onSyncSettings, onOpenSyncCenter, onHostChanged,
 }: Props) {
@@ -69,8 +54,6 @@ export function GlobalSettingsModal({
   const [toolRequests, setToolRequests] = useState<ToolRequestSettings | null>(null);
   const [selfUpdate, setSelfUpdate] = useState<SelfUpdateState | null>(null);
   const [selfUpdateResult, setSelfUpdateResult] = useState<SelfUpdateApplyResult | null>(null);
-  const [draft, setDraft] = useState<ModelPreset | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const { progress: syncProgress, elapsedSeconds: syncElapsedSeconds } = useSyncProgress(open && syncing);
@@ -89,8 +72,6 @@ export function GlobalSettingsModal({
     setCodeReview(state?.code_review ?? null);
     setToolRequests(state?.tool_requests ?? null);
     setSelfUpdateResult(null);
-    setDraft(null);
-    setEditingId(null);
     setRemoteUrl(state?.sync.remote_url ?? "");
     setPrivacyAcknowledged(state?.sync.configured ?? false);
     setSyncError(null);
@@ -111,34 +92,6 @@ export function GlobalSettingsModal({
     setError(null);
     try {
       onChanged(await updateGlobalDefaults(defaults));
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const savePreset = async () => {
-    if (!draft) return;
-    setSaving(true);
-    setError(null);
-    try {
-      const normalized: ModelPreset = {
-        ...draft,
-        id: draft.id.trim(),
-        label: draft.label.trim(),
-        model: draft.model.trim(),
-        description: draft.description?.trim() ?? "",
-        model_provider: draft.model_provider?.trim() || null,
-        service_tier: draft.service_tier?.trim() || null,
-        reasoning_effort: draft.reasoning_effort?.trim() || null,
-      };
-      const next = editingId
-        ? await replaceModelPreset(normalized)
-        : await createModelPreset(normalized);
-      onChanged(next);
-      setDraft(null);
-      setEditingId(null);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -199,20 +152,6 @@ export function GlobalSettingsModal({
       }
     } finally {
       setApplyingUpdate(false);
-    }
-  };
-
-  const removePreset = async (preset: ModelPreset) => {
-    if (!window.confirm(`Delete model preset “${preset.label}”?`)) return;
-    setSaving(true);
-    setError(null);
-    try {
-      await deleteModelPreset(preset.id);
-      onChanged(await getGlobalState());
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setSaving(false);
     }
   };
 
@@ -560,48 +499,7 @@ export function GlobalSettingsModal({
             </section>
           )}
 
-          <section className="rounded-lg border border-line bg-surface-raised p-4 shadow-card">
-            <div className="mb-3 flex items-center justify-between">
-              <div>
-                <div className="font-display text-sm font-semibold text-ink-strong">Model presets</div>
-                <div className="text-[11px] text-ink-muted">All entries come from the global configuration and are editable.</div>
-              </div>
-              <button type="button" onClick={() => { setEditingId(null); setDraft({ ...EMPTY_PRESET }); }} className={primaryButton}>+ Add preset</button>
-            </div>
-            <div className="space-y-2">
-              {presets.map((preset) => (
-                <div key={preset.id} className="flex items-start justify-between gap-3 rounded-md border border-line bg-surface-sunken px-3 py-2.5">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-ink-strong"><span>{preset.label}</span>{preset.is_default && <span className="rounded bg-brand-soft px-1.5 py-0.5 text-[9px] text-brand-ink">project default</span>}{preset.id === codeReview?.model_preset_id && <span className="rounded bg-state-done-soft px-1.5 py-0.5 text-[9px] text-state-done">review default</span>}<span className="rounded border border-line px-1.5 py-0.5 font-mono text-[9px] text-ink-muted">{preset.status}</span></div>
-                    <div className="mt-1 font-mono text-[10px] text-ink-muted">{preset.id} · {preset.provider} · {preset.model}{preset.reasoning_effort ? ` · ${preset.reasoning_effort}` : ""}</div>
-                    {preset.description && <div className="mt-1 text-[11px] text-ink-muted">{preset.description}</div>}
-                  </div>
-                  <div className="flex gap-1">
-                    <button type="button" onClick={() => { setEditingId(preset.id); setDraft({ ...preset }); }} className={secondaryButton}>Edit</button>
-                    <button type="button" disabled={saving} onClick={() => void removePreset(preset)} className={`${secondaryButton} hover:text-state-error`}>Delete</button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          {draft && (
-            <section className="rounded-lg border border-brand/40 bg-surface-raised p-4 shadow-card">
-              <div className="mb-3 font-display text-sm font-semibold text-ink-strong">{editingId ? "Edit preset" : "Add preset"}</div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <Field label="ID"><input value={draft.id} disabled={editingId !== null} onChange={(event) => setDraft({ ...draft, id: event.target.value })} className={inputClass} placeholder="my-model-high" /></Field>
-                <Field label="Label"><input value={draft.label} onChange={(event) => setDraft({ ...draft, label: event.target.value })} className={inputClass} placeholder="My model (High)" /></Field>
-                <Field label="Provider"><select value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as ModelPreset["provider"] })} className={inputClass}><option value="codex">Codex</option><option value="claude">Claude</option><option value="tclaude">TClaude</option><option value="agy">Antigravity</option></select></Field>
-                <Field label="Model"><input value={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value })} className={inputClass} /></Field>
-                <Field label="Reasoning effort"><input value={draft.reasoning_effort ?? ""} onChange={(event) => setDraft({ ...draft, reasoning_effort: event.target.value || null })} className={inputClass} placeholder="high" /></Field>
-                <Field label="Status"><select value={draft.status} onChange={(event) => setDraft({ ...draft, status: event.target.value as ModelPreset["status"] })} className={inputClass}><option value="active">Active</option><option value="compatibility">Compatibility</option></select></Field>
-                <Field label="Model provider"><input value={draft.model_provider ?? ""} onChange={(event) => setDraft({ ...draft, model_provider: event.target.value || null })} className={inputClass} /></Field>
-                <Field label="Service tier"><input value={draft.service_tier ?? ""} onChange={(event) => setDraft({ ...draft, service_tier: event.target.value || null })} className={inputClass} /></Field>
-                <label className="flex flex-col gap-1 sm:col-span-2"><span className={labelClass}>Description</span><textarea value={draft.description ?? ""} onChange={(event) => setDraft({ ...draft, description: event.target.value })} className={`${inputClass} min-h-16 resize-y`} /></label>
-              </div>
-              <div className="mt-3 flex justify-end gap-2"><button type="button" onClick={() => { setDraft(null); setEditingId(null); }} className={secondaryButton}>Cancel</button><button type="button" disabled={saving || !draft.id.trim() || !draft.label.trim() || !draft.model.trim()} onClick={() => void savePreset()} className={primaryButton}>{saving ? "Saving…" : "Save preset"}</button></div>
-            </section>
-          )}
+          {state && <ModelPresetsSection state={state} onChanged={onChanged} />}
         </div>
     </ModalShell>
   );

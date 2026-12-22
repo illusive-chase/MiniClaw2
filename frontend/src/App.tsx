@@ -81,9 +81,10 @@ import { setPlanspaceLaneContext } from "./canvas/nodes/PlanspaceLaneNode";
 import { setTemplateGroupContext } from "./canvas/nodes/TemplateGroupNode";
 import { setTemplateInstanceBoxContext } from "./canvas/nodes/TemplateInstanceBoxNode";
 import { SidePanel } from "./panel/SidePanel";
+import { MeetingPanel } from "./components/meeting/MeetingPanel";
 import { NewProjectModal } from "./components/NewProjectModal";
 import { RemoteAccessModal } from "./components/RemoteAccessModal";
-import { CodeXml, Search, Settings2 } from "lucide-react";
+import { CodeXml, Mic, Search, Settings2 } from "lucide-react";
 import { NodeSearchPanel } from "./components/NodeSearchPanel";
 import type { NodeSearchFocusRequest } from "./nodeSearch";
 import { SaveAsTemplateModal } from "./components/SaveAsTemplateModal";
@@ -681,8 +682,11 @@ export function App({ deepLink = null }: { deepLink?: CanvasRoute | null } = {})
    * or the panel's close button closes. */
   const [panelState, setPanelState] = useState<{
     open: boolean;
-    mode: "details" | "library";
+    mode: "details" | "library" | "meeting";
   }>(() => readPanelState());
+  /* Global meeting panel on the landing page: the meeting is not tied to a
+   * project or lane; the user names them inside the conversation. */
+  const [landingMeetingOpen, setLandingMeetingOpen] = useState(false);
   useEffect(() => {
     try {
       window.localStorage.setItem("miniclaw.panelState", JSON.stringify(panelState));
@@ -711,6 +715,13 @@ export function App({ deepLink = null }: { deepLink?: CanvasRoute | null } = {})
       prev.open && prev.mode === "library"
         ? { ...prev, open: false }
         : { open: true, mode: "library" },
+    );
+  }, []);
+  const toggleMeeting = useCallback(() => {
+    setPanelState((prev) =>
+      prev.open && prev.mode === "meeting"
+        ? { ...prev, open: false }
+        : { open: true, mode: "meeting" },
     );
   }, []);
   const inspectNode = useCallback((nodeId: string | null) => {
@@ -3325,6 +3336,21 @@ export function App({ deepLink = null }: { deepLink?: CanvasRoute | null } = {})
           }}
           headerStatus={(
             <>
+              <button
+                type="button"
+                onClick={() => setLandingMeetingOpen((value) => !value)}
+                aria-pressed={landingMeetingOpen}
+                className={
+                  "inline-flex h-8 w-8 items-center justify-center rounded-md border transition " +
+                  (landingMeetingOpen
+                    ? "border-line-strong bg-surface-sunken text-ink"
+                    : "border-line bg-surface text-ink-muted hover:border-line-strong hover:bg-surface-sunken hover:text-ink")
+                }
+                title="全局会议"
+                aria-label="展开 / 收起全局会议面板"
+              >
+                <Mic size={17} />
+              </button>
               <RunStatusButton
                 enabled
                 entries={activeNodesFeed.entries}
@@ -3370,6 +3396,23 @@ export function App({ deepLink = null }: { deepLink?: CanvasRoute | null } = {})
           }}
           />
         </div>
+        <aside
+          aria-hidden={!landingMeetingOpen}
+          className={
+            "fixed inset-y-0 right-0 z-40 flex w-[380px] flex-col border-l border-line bg-surface-sunken shadow-modal transition-transform will-change-transform " +
+            (landingMeetingOpen
+              ? "translate-x-0 duration-modal ease-out"
+              : "pointer-events-none translate-x-full duration-base ease-in")
+          }
+        >
+          {landingMeetingOpen && (
+            <MeetingPanel
+              open={landingMeetingOpen}
+              onClose={() => setLandingMeetingOpen(false)}
+              modelPresets={modelPresets}
+            />
+          )}
+        </aside>
         {syncOverlays}
         {canvasTabFallback && (
           <div className="fixed bottom-5 left-1/2 z-[70] -translate-x-1/2 rounded-[10px] border border-line bg-surface-raised px-3.5 py-2 text-[12.5px] text-ink shadow-modal">
@@ -3874,6 +3917,22 @@ export function App({ deepLink = null }: { deepLink?: CanvasRoute | null } = {})
             </svg>
           </button>
 
+          <button
+            type="button"
+            onClick={toggleMeeting}
+            aria-pressed={panelState.open && panelState.mode === "meeting"}
+            className={
+              "inline-flex h-8 w-8 items-center justify-center rounded-md border transition " +
+              (panelState.open && panelState.mode === "meeting"
+                ? "border-line-strong bg-surface-sunken text-ink"
+                : "border-line bg-surface text-ink-muted hover:border-line-strong hover:bg-surface-sunken hover:text-ink")
+            }
+            title="会议模式"
+            aria-label="展开 / 收起会议模式面板"
+          >
+            <Mic size={17} />
+          </button>
+
           {syncOverviewState.overview?.source.state === "available" && (
             <button
               type="button"
@@ -4033,7 +4092,14 @@ export function App({ deepLink = null }: { deepLink?: CanvasRoute | null } = {})
             }
           >
             <AsideModeSwap mode={panelState.mode} open={panelState.open}>
-            {panelState.mode === "library" ? (
+            {panelState.mode === "meeting" ? (
+              <MeetingPanel
+                open={panelState.open}
+                onClose={closePanel}
+                modelPresets={modelPresets}
+                defaultModelPresetId={session?.model_preset_id}
+              />
+            ) : panelState.mode === "library" ? (
               <LibraryDock
                 refreshToken={libraryRefreshToken}
                 surfaceNewToken={librarySurfaceToken}
@@ -4438,14 +4504,17 @@ function pendingBanner(
   };
 }
 
-function readPanelState(): { open: boolean; mode: "details" | "library" } {
+function readPanelState(): { open: boolean; mode: "details" | "library" | "meeting" } {
   try {
     const raw = window.localStorage.getItem("miniclaw.panelState");
     if (raw) {
       const parsed = JSON.parse(raw) as { open?: unknown; mode?: unknown };
-      const mode = parsed.mode === "library" || parsed.mode === "templates"
-        ? "library"
-        : "details";
+      const mode =
+        parsed.mode === "meeting"
+          ? "meeting"
+          : parsed.mode === "library" || parsed.mode === "templates"
+            ? "library"
+            : "details";
       return { open: parsed.open === true, mode };
     }
   } catch {

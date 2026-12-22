@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal, Protocol
 
-from .models import GateView, LaneInfo, NodeView, PromoteOutcome
+from .models import GateView, LaneInfo, NodeView, ProjectInfo, PromoteOutcome
 
 
 class WorkspacePort(Protocol):
+    async def list_projects(self) -> list[ProjectInfo]: ...
+
     async def list_lanes(self, project_id: str) -> list[LaneInfo]: ...
 
     async def list_nodes(

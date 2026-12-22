@@ -1,8 +1,10 @@
 """HMAC-signed short-lived meeting join tokens.
 
 ``join_token = base64url(payload).base64url(hmac_sha256(secret, payload))``
-where payload is ``meeting_id|project_id|exp``. Tokens are bound to one
-project and one meeting, and expire after the configured TTL.
+where payload is ``meeting_id|project_id|exp``. A token may be bound to one
+project, or carry an empty ``project_id`` for a global meeting where the user
+picks the project and lane inside the conversation. Tokens are bound to one
+meeting and expire after the configured TTL.
 """
 
 from __future__ import annotations
@@ -75,7 +77,11 @@ def verify_token(
         raise TokenError("token expired")
     if meeting_id is not None and raw_meeting != meeting_id:
         raise TokenError("token does not belong to this meeting")
-    if project_id is not None and raw_project != project_id:
+    if (
+        project_id is not None
+        and raw_project
+        and raw_project != project_id
+    ):
         raise TokenError("token does not belong to this project")
     return MeetingTokenClaims(
         meeting_id=raw_meeting,

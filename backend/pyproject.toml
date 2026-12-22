@@ -26,15 +26,20 @@ feishu = [
 wecom = [
     "websockets>=13.0",
 ]
-# Meeting mode (optional). Versions are deliberately unpinned until an
-# isolated install verifies SmallWebRTCTransport + GeminiLiveLLMService; pin
-# and add an assertion test at that point (docs/pipecat-meeting-mode-spec.md).
+# Meeting mode: OpenSkydive-style WebSocket session (JSON envelope + PCM16
+# 24 kHz audio frames), the single meeting agent, and pluggable STT/TTS.
+# No Pipecat and no WebRTC.
 meeting = [
-    "pipecat-ai[google,openai,silero,webrtc]",
-    "anthropic",
-    "openai",
-    "google-genai",
-    "pillow",
+    "httpx>=0.27",
+    # On-device speech models (audio/local_speech.py), pinned like Freefall's
+    # local-stt extra: onnx-asr has the preprocessing/decoding, onnxruntime
+    # runs the quantized models on CPU. These wheels cover Python 3.12-3.13.
+    "onnx-asr==0.13.0; python_version >= '3.12' and python_version < '3.14'",
+    "onnxruntime==1.23.2; python_version >= '3.12' and python_version < '3.14'",
+    "numpy==2.5.5; python_version >= '3.12' and python_version < '3.14'",
+    "flatbuffers==26.12.11; python_version >= '3.12' and python_version < '3.14'",
+    "protobuf==7.37.0; python_version >= '3.12' and python_version < '3.14'",
+    "sympy==1.14.0; python_version >= '3.12' and python_version < '3.14'",
 ]
 test = [
     "httpx2>=2.0",
@@ -55,8 +60,8 @@ packages = [
     "miniclaw2.migrations.steps",
     "miniclaw2.meeting",
     "miniclaw2.meeting.adapters",
+    "miniclaw2.meeting.audio",
     "miniclaw2.meeting.brain",
-    "miniclaw2.meeting.pipeline",
     "miniclaw2.meeting.server",
 ]
 

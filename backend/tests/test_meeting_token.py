@@ -49,6 +49,17 @@ class MeetingTokenTests(unittest.TestCase):
         with self.assertRaises(TokenError):
             verify_token("secret", token, now=1010, meeting_id="m2")
 
+    def test_global_token_has_empty_project_and_matches_any_project(self) -> None:
+        token, _ = issue_token(
+            "secret", meeting_id="mg", project_id="", ttl_seconds=60, now=1000
+        )
+        claims = verify_token("secret", token, now=1010)
+        self.assertEqual(claims.project_id, "")
+        self.assertEqual(
+            verify_token("secret", token, now=1010, project_id="p1").meeting_id,
+            "mg",
+        )
+
     def test_wrong_secret_and_tampering_rejected(self) -> None:
         token, _ = issue_token(
             "secret", meeting_id="m1", project_id="p1", ttl_seconds=60, now=1000
@@ -81,15 +92,16 @@ class MeetingTokenTests(unittest.TestCase):
 
 
 class ImportIsolationTests(unittest.TestCase):
-    def test_import_meeting_does_not_import_pipecat(self) -> None:
+    def test_import_meeting_uses_no_pipecat(self) -> None:
         code = (
             "import sys; import miniclaw2.meeting; "
-            "assert 'pipecat' not in sys.modules, 'pipecat imported eagerly'; "
             "import miniclaw2.meeting.adapters.memory; "
+            "import miniclaw2.meeting.audio; "
             "import miniclaw2.meeting.brain.coordinator; "
-            "import miniclaw2.meeting.pipeline.injector; "
+            "import miniclaw2.meeting.protocol; "
+            "import miniclaw2.meeting.session; "
             "import miniclaw2.meeting.server.app; "
-            "assert 'pipecat' not in sys.modules, 'pipecat imported eagerly'; "
+            "assert 'pipecat' not in sys.modules, 'pipecat should be gone'; "
             "print('ok')"
         )
         result = subprocess.run(
@@ -100,11 +112,18 @@ class ImportIsolationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "ok")
 
+    def test_meeting_extra_has_no_pipecat(self) -> None:
+        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        text = pyproject.read_text(encoding="utf-8")
+        self.assertNotIn("pipecat", text)
+        self.assertNotIn("pillow", text.split("[project.optional-dependencies]", 1)[1])
+
     def test_meeting_does_not_import_registry(self) -> None:
         code = (
             "import sys; import miniclaw2.meeting, miniclaw2.meeting.adapters.http, "
             "miniclaw2.meeting.adapters.memory, miniclaw2.meeting.brain.coordinator, "
-            "miniclaw2.meeting.brain.executor; "
+            "miniclaw2.meeting.brain.agent, miniclaw2.meeting.brain.tools, "
+            "miniclaw2.meeting.session, miniclaw2.meeting.server.app; "
             "assert 'miniclaw2.registry' not in sys.modules; print('ok')"
         )
         result = subprocess.run(

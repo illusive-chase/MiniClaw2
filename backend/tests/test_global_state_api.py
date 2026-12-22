@@ -310,6 +310,166 @@ class GlobalStateApiTest(unittest.TestCase):
         response = self.client.post("/global-state/model-presets", json=existing)
         self.assertEqual(response.status_code, 409)
 
+    def test_model_presets_can_be_reordered(self) -> None:
+        before = self.client.get("/global-state").json()["model_presets"]
+        ids = [item["id"] for item in before]
+        reversed_ids = list(reversed(ids))
+
+        response = self.client.put(
+            "/global-state/model-presets/order", json={"ids": reversed_ids}
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in response.json()["model_presets"]],
+            reversed_ids,
+        )
+        persisted = load_global_config(self.root)
+        self.assertEqual(
+            [item.id for item in persisted.model_presets], reversed_ids
+        )
+        listed = self.client.get("/model-presets").json()
+        self.assertEqual([item["id"] for item in listed], reversed_ids)
+
+    def test_reorder_rejects_non_permutation(self) -> None:
+        ids = [
+            item["id"]
+            for item in self.client.get("/global-state").json()["model_presets"]
+        ]
+        response = self.client.put(
+            "/global-state/model-presets/order", json={"ids": ids[:-1]}
+        )
+        self.assertEqual(response.status_code, 400)
+
+        duplicate = self.client.put(
+            "/global-state/model-presets/order",
+            json={"ids": [ids[0], *ids[:-1]]},
+        )
+        self.assertEqual(duplicate.status_code, 400)
+
+    def test_duplicate_preset_inserts_unique_copy_after_source(self) -> None:
+        created = self.client.post(
+            "/global-state/model-presets/opus-4-8/duplicate"
+        )
+        self.assertEqual(created.status_code, 201)
+        body = created.json()
+        new_preset = body["preset"]
+        self.assertEqual(new_preset["id"], "opus-4-8-copy")
+        self.assertEqual(new_preset["label"], "Claude Opus 4.8 (1M) (copy)")
+        self.assertEqual(new_preset["provider"], "claude")
+        self.assertEqual(new_preset["model"], "claude-opus-4-8[1m]")
+        self.assertEqual(new_preset["reasoning_effort"], "xhigh")
+        self.assertFalse(new_preset["is_default"])
+        ids = [item["id"] for item in body["state"]["model_presets"]]
+        self.assertEqual(ids.index("opus-4-8-copy"), ids.index("opus-4-8") + 1)
+
+        again = self.client.post(
+            "/global-state/model-presets/opus-4-8/duplicate"
+        ).json()
+        self.assertEqual(again["preset"]["id"], "opus-4-8-copy-2")
+        self.assertEqual(
+            again["preset"]["label"], "Claude Opus 4.8 (1M) (copy) 2"
+        )
+        self.assertEqual(
+            self.client.post(
+                "/global-state/model-presets/missing/duplicate"
+            ).status_code,
+            404,
+        )
+
+    def test_batch_delete_skips_protected_presets(self) -> None:
+        response = self.client.post(
+            "/global-state/model-presets/batch",
+            json={
+                "action": "delete",
+                "ids": ["gpt-5.6", "opus-4-8", "missing"],
+            },
+        )
+        self.assertEqual(response.status_code, 404)
+
+        response = self.client.post(
+            "/global-state/model-presets/batch",
+            json={
+                "action": "delete",
+                "ids": ["gpt-5.6", "opus-4-8"],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["deleted"], ["opus-4-8"])
+        self.assertEqual(
+            body["skipped"],
+            [{"id": "gpt-5.6", "reason": "cannot delete the default model preset"}],
+        )
+        remaining = {
+            item["id"] for item in body["state"]["model_presets"]
+        }
+        self.assertNotIn("opus-4-8", remaining)
+        self.assertIn("gpt-5.6", remaining)
+
+    def test_batch_set_status_updates_and_skips_defaults(self) -> None:
+        response = self.client.post(
+            "/global-state/model-presets/batch",
+            json={
+                "action": "set_status",
+                "ids": ["gpt-5.6", "opus-4-8"],
+                "status": "compatibility",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["updated"], ["opus-4-8"])
+        self.assertEqual(
+            body["skipped"],
+            [
+                {
+                    "id": "gpt-5.6",
+                    "reason": "cannot deactivate the default model preset",
+                }
+            ],
+        )
+        statuses = {
+            item["id"]: item["status"]
+            for item in body["state"]["model_presets"]
+        }
+        self.assertEqual(statuses["opus-4-8"], "compatibility")
+        self.assertEqual(statuses["gpt-5.6"], "active")
+
+        restored = self.client.post(
+            "/global-state/model-presets/batch",
+            json={
+                "action": "set_status",
+                "ids": ["opus-4-8"],
+                "status": "active",
+            },
+        ).json()
+        self.assertEqual(restored["updated"], ["opus-4-8"])
+        self.assertEqual(restored["skipped"], [])
+
+        missing_status = self.client.post(
+            "/global-state/model-presets/batch",
+            json={"action": "set_status", "ids": ["opus-4-8"]},
+        )
+        self.assertEqual(missing_status.status_code, 400)
+
+    def test_batch_duplicate_creates_copy_after_each_source(self) -> None:
+        response = self.client.post(
+            "/global-state/model-presets/batch",
+            json={"action": "duplicate", "ids": ["opus-4-8", "gpt-5.6"]},
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(
+            body["created"],
+            [
+                {"source_id": "opus-4-8", "id": "opus-4-8-copy"},
+                {"source_id": "gpt-5.6", "id": "gpt-5.6-copy"},
+            ],
+        )
+        ids = [item["id"] for item in body["state"]["model_presets"]]
+        self.assertEqual(ids.index("opus-4-8-copy"), ids.index("opus-4-8") + 1)
+        self.assertEqual(ids.index("gpt-5.6-copy"), ids.index("gpt-5.6") + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

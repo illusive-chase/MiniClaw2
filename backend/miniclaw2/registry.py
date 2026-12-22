@@ -1641,7 +1641,10 @@ class ProjectRegistry:
         rt = self._runtimes.get(pid)
         if rt is None:
             return None, []
-        project = self.require_native(pid)
+        # Archive state lives in the synced project record, so a host that has
+        # not bound the project here may still archive it.
+        self.store.assert_writable()
+        project = rt.project
         if project.archived_at is not None:
             return project, []
         from .context_refresh import context_refresh_status
@@ -1663,7 +1666,8 @@ class ProjectRegistry:
         rt = self._runtimes.get(pid)
         if rt is None:
             return None
-        project = self.require_native(pid)
+        self.store.assert_writable()
+        project = rt.project
         if project.archived_at is None:
             return project
         project.archived_at = None

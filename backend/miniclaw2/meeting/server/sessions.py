@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from ..config import MeetingConfig
+from ..records import TranscriptLog
 from ..token import MeetingTokenClaims, TokenError, verify_token
 
 SessionStatus = Literal["created", "active", "ended"]
@@ -23,6 +24,7 @@ class MeetingSession:
     expires_at: float = 0.0
     minuted: bool = False
     tasks: list[str] = field(default_factory=list)
+    records: TranscriptLog = field(default_factory=TranscriptLog)
 
 
 class SessionRegistry:
@@ -100,4 +102,5 @@ class SessionRegistry:
             "status": session.status,
             "created_at": session.created_at,
             "ended_at": session.ended_at,
+            "record_count": len(session.records.list()),
         }

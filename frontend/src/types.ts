@@ -239,6 +239,7 @@ export type SessionInfo = {
   read_only: boolean;
   can_delete: boolean;
   can_bind_here: boolean;
+  can_archive: boolean;
   can_unarchive: boolean;
   /** Absolute project directory on this device, or "" when unbound here. */
   root_path?: string;

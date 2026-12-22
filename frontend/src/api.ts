@@ -64,6 +64,12 @@ import type {
 } from "./types";
 import type { TemplateRewritePayload } from "./templateEditor";
 import type { DiffArtifact } from "./components/DiffViewer";
+import type {
+  MeetingGateInfo,
+  MeetingModelCatalog,
+  MeetingSpeechModel,
+  MeetingTokenResponse,
+} from "./meeting";
 import { toNodeInfo } from "./nodeProjection";
 
 export const AUTH_REQUIRED_EVENT = "miniclaw2:auth-required";
@@ -624,6 +630,55 @@ export async function deleteModelPreset(presetId: string): Promise<void> {
   if (!res.ok) {
     throw new ApiError("deleteModelPreset", res.status, await readErrorDetail(res));
   }
+}
+
+export async function reorderModelPresets(ids: string[]): Promise<GlobalState> {
+  const res = await fetch("/global-state/model-presets/order", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ids }),
+  });
+  if (!res.ok) {
+    throw new ApiError("reorderModelPresets", res.status, await readErrorDetail(res));
+  }
+  return res.json();
+}
+
+export async function duplicateModelPreset(
+  presetId: string,
+): Promise<{ state: GlobalState; preset: ModelPreset }> {
+  const res = await fetch(
+    `/global-state/model-presets/${encodeURIComponent(presetId)}/duplicate`,
+    { method: "POST" },
+  );
+  if (!res.ok) {
+    throw new ApiError("duplicateModelPreset", res.status, await readErrorDetail(res));
+  }
+  return res.json();
+}
+
+export type BatchModelPresetResult = {
+  state: GlobalState;
+  deleted: string[];
+  updated: string[];
+  created: { source_id: string; id: string }[];
+  skipped: { id: string; reason: string }[];
+};
+
+export async function batchModelPresets(body: {
+  action: "delete" | "set_status" | "duplicate";
+  ids: string[];
+  status?: "active" | "compatibility";
+}): Promise<BatchModelPresetResult> {
+  const res = await fetch("/global-state/model-presets/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    throw new ApiError("batchModelPresets", res.status, await readErrorDetail(res));
+  }
+  return res.json();
 }
 
 export async function getHome(): Promise<HomeLayout> {
@@ -1805,4 +1860,41 @@ export async function getCodeAnalysis(sessionId: string, path: string): Promise<
   if (res.status === 404) return { kind: "none" };
   if (!res.ok) throw new ApiError("getCodeAnalysis", res.status, await readErrorDetail(res));
   return { kind: "ready", analysis: await res.json(), etag: res.headers.get("ETag") };
+}
+
+/* ── meeting mode ─────────────────────────────────────────────────────── */
+
+export async function createMeetingToken(): Promise<MeetingTokenResponse> {
+  const res = await fetch("/meeting/token", { method: "POST" });
+  if (!res.ok) {
+    throw new ApiError("createMeetingToken", res.status, await readErrorDetail(res));
+  }
+  return res.json();
+}
+
+export async function listMeetingSpeechModels(): Promise<{
+  default_stt: string;
+  models: MeetingSpeechModel[];
+}> {
+  const res = await fetch("/meeting/speech-models");
+  if (!res.ok) {
+    throw new ApiError("listMeetingSpeechModels", res.status, await readErrorDetail(res));
+  }
+  return res.json();
+}
+
+export async function listMeetingModels(): Promise<MeetingModelCatalog> {
+  const res = await fetch("/meeting/models");
+  if (!res.ok) {
+    throw new ApiError("listMeetingModels", res.status, await readErrorDetail(res));
+  }
+  return res.json();
+}
+
+export async function listMeetingGates(
+  sessionId: string,
+): Promise<MeetingGateInfo[]> {
+  const res = await fetch(`/sessions/${encodeURIComponent(sessionId)}/meeting/gates`);
+  if (!res.ok) throw new ApiError("listMeetingGates", res.status, await readErrorDetail(res));
+  return res.json();
 }

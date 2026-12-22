@@ -1,4 +1,4 @@
-"""Host-local meeting secrets: provider API keys and the HMAC join secret.
+"""Host-local meeting secrets: the HMAC join secret.
 
 Kept out of metadata sync: the inventory excludes ``meeting.local.json`` and
 the store ``.gitignore`` lists it, matching ``feishu.local.json``.
@@ -11,7 +11,7 @@ import os
 import secrets
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 MEETING_LOCAL_FILENAME = "meeting.local.json"
 
@@ -20,7 +20,6 @@ class MeetingLocalConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     join_secret: str = ""
-    api_keys: dict[str, str] = Field(default_factory=dict)
 
 
 def meeting_local_path(root: Path) -> Path:

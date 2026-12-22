@@ -226,8 +226,8 @@ function ProjectSidebar({
           <button
             type="button"
             className={BUTTON + " flex-1"}
-            disabled={archived ? !session.can_unarchive : locked}
-            title={locked ? "未绑定的项目不能归档" : undefined}
+            disabled={archived ? !session.can_unarchive : !session.can_archive}
+            title={!archived && !session.can_archive ? "当前存储不可写，不能归档" : undefined}
             onClick={() => onArchive(!archived)}
           >
             {archived ? <ArchiveRestore size={15} /> : <Archive size={15} />}

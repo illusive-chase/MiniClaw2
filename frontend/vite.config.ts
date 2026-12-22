@@ -21,6 +21,7 @@ export default defineConfig({
       "/health": backendUrl,
       "/home": backendUrl,
       "/hosts": backendUrl,
+      "/meeting": backendUrl,
       "/migrations": backendUrl,
       "/model-presets": backendUrl,
       "/principles": backendUrl,

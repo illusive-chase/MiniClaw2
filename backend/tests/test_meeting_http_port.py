@@ -43,6 +43,9 @@ class FakeRegistry:
     def get_project(self, sid: str):
         return self.project if sid == "p1" else None
 
+    def list_projects(self):
+        return [self.project]
+
     def list_nodes(self, sid: str):
         return list(self.nodes.values()) if sid == "p1" else None
 
@@ -123,14 +126,26 @@ def run(coro):
     return asyncio.run(coro)
 
 
+class _StubLauncher:
+    def __init__(self) -> None:
+        self.base_url = "http://127.0.0.1:9999"
+        self.calls: list[str | None] = []
+
+    def ensure_running(self, *, workspace_url: str | None = None) -> str:
+        self.calls.append(workspace_url)
+        return self.base_url
+
+
 class HttpPortTests(unittest.TestCase):
     def setUp(self) -> None:
         self.registry = FakeRegistry()
+        self.launcher = _StubLauncher()
         self.app = FastAPI()
         install_meeting_routes(
             self.app,
             registry=self.registry,
             require_execution_project=lambda sid: None,
+            meeting_launcher=self.launcher,
         )
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.app),
@@ -185,6 +200,49 @@ class HttpPortTests(unittest.TestCase):
         self.assertEqual(self.registry.resolved, [("g1", True, "postgres")])
         self.assertEqual(run(self.port.list_gates("p1")), [])
 
+    def test_global_token_and_projects_endpoint(self) -> None:
+        from miniclaw2.meeting.local_config import load_meeting_local
+        from miniclaw2.meeting.token import verify_token
+
+        res = run(self.client.post("/meeting/token"))
+        self.assertEqual(res.status_code, 200, res.text)
+        payload = res.json()
+        self.assertEqual(payload["project_id"], "")
+        secret = load_meeting_local(self.registry.store.root).join_secret
+        claims = verify_token(secret, payload["join_token"])
+        self.assertEqual(claims.project_id, "")
+        # A global token is accepted for any project's meeting routes too.
+        verify_token(secret, payload["join_token"], project_id="p1")
+        projects = run(self.port.list_projects())
+        self.assertEqual([item.project_id for item in projects], ["p1"])
+        listed = run(self.client.get("/meeting/projects"))
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertEqual(listed.json()[0]["project_id"], "p1")
+
+    def test_meeting_models_groups_presets_by_predefined_provider(self) -> None:
+        res = run(self.client.get("/meeting/models"))
+        self.assertEqual(res.status_code, 200, res.text)
+        payload = res.json()
+        self.assertEqual(payload["default_model_preset_id"], "gpt-5.6")
+        providers = {item["provider"]: item for item in payload["providers"]}
+        self.assertEqual(
+            list(providers), ["claude", "tclaude", "codex", "agy"]
+        )
+        self.assertEqual(providers["claude"]["label"], "Claude Code")
+        codex_ids = [
+            model["preset_id"] for model in providers["codex"]["models"]
+        ]
+        self.assertIn("gpt-5.6", codex_ids)
+        # Compatibility presets are not selectable for new work.
+        self.assertNotIn("gpt-5.5", codex_ids)
+        agy_models = providers["agy"]["models"]
+        self.assertEqual(agy_models[0]["model"], "gemini-4-neon-high")
+        # The project-scoped alias serves the same catalog.
+        scoped = run(self.client.get("/sessions/p1/meeting/models"))
+        self.assertEqual(scoped.json(), payload)
+        missing = run(self.client.get("/sessions/nope/meeting/models"))
+        self.assertEqual(missing.status_code, 404)
+
     def test_token_endpoint_issues_verifiable_token(self) -> None:
         from miniclaw2.meeting.local_config import load_meeting_local
         from miniclaw2.meeting.token import verify_token
@@ -193,7 +251,14 @@ class HttpPortTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.text)
         payload = res.json()
         self.assertTrue(payload["meeting_id"].startswith("m_"))
-        self.assertEqual(payload["ice_servers"], [])
+        self.assertEqual(payload["protocol"], "openskydive-v1")
+        self.assertTrue(payload["ws_url"].endswith("/v1/session"))
+        self.assertTrue(payload["ws_url"].startswith("ws://127.0.0.1:9999/"))
+        self.assertNotIn("ice_servers", payload)
+        self.assertEqual(len(self.launcher.calls), 1)
+        self.assertTrue(payload["speech"]["stt"])
+        self.assertTrue(payload["speech"]["models"])
+        self.assertTrue(payload["models"]["providers"])
         secret = load_meeting_local(self.registry.store.root).join_secret
         claims = verify_token(secret, payload["join_token"], project_id="p1")
         self.assertEqual(claims.meeting_id, payload["meeting_id"])

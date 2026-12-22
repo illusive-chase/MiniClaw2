@@ -14,7 +14,7 @@ try:  # the repo's test stack ships httpx2 under this import name
 except ImportError:  # pragma: no cover - fallback for a plain httpx install
     import httpx as _httpx  # type: ignore[no-redef]
 
-from ..models import GateView, LaneInfo, NodeView, PromoteOutcome
+from ..models import GateView, LaneInfo, NodeView, ProjectInfo, PromoteOutcome
 
 
 class PortError(RuntimeError):
@@ -66,6 +66,10 @@ class HttpWorkspacePort:
             self._client = None
 
     # --- WorkspacePort ---
+
+    async def list_projects(self) -> list[ProjectInfo]:
+        data = await self._request("GET", "/meeting/projects")
+        return [ProjectInfo.model_validate(item) for item in data]
 
     async def list_lanes(self, project_id: str) -> list[LaneInfo]:
         data = await self._request("GET", f"/sessions/{project_id}/meeting/lanes")

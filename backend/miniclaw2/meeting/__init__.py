@@ -1,8 +1,8 @@
-"""Meeting mode: a voice/voice-adjacent control plane over a workspace port.
+"""Meeting mode: a voice/text control plane over a workspace port.
 
-The package is import-safe without the optional ``meeting`` extra: nothing
-here imports ``pipecat`` at module import time, and the coupling surface is
-``meeting.ports.WorkspacePort``. It never imports ``miniclaw2.registry``.
+The package is import-safe with the core dependencies: no Pipecat or WebRTC
+client is imported, and the coupling surface is ``meeting.ports.WorkspacePort``.
+It never imports ``miniclaw2.registry``.
 """
 
 from __future__ import annotations

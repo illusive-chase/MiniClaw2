@@ -36,6 +36,15 @@ PROMOTE_CODES = frozenset({
 })
 
 
+class ProjectInfo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str
+    name: str
+    archived: bool = False
+    lane_count: int = 0
+
+
 class LaneInfo(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

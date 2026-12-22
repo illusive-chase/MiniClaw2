@@ -246,6 +246,20 @@ class UpdateToolRequestSettingsRequest(BaseModel):
     timeout_action: Literal["accept", "reject"] | None = None
 
 
+class ReorderModelPresetsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[str]
+
+
+class BatchModelPresetsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["delete", "set_status", "duplicate"]
+    ids: list[str]
+    status: Literal["active", "compatibility"] | None = None
+
+
 class FeishuRegisterRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -439,6 +453,7 @@ class SessionInfo(BaseModel):
     read_only: bool = False
     can_delete: bool = True
     can_bind_here: bool = False
+    can_archive: bool = False
     can_unarchive: bool = False
     # Empty unless this host has a local binding: an unbound project's
     # `root_path` is a sentinel, not a directory anyone could open.
@@ -983,6 +998,12 @@ def create_app(
                 await code_index.shutdown()
             except Exception:  # noqa: BLE001
                 logger.exception("failed to stop code analysis processes")
+            stop_meeting = getattr(_app.state, "stop_meeting_server", None)
+            if callable(stop_meeting):
+                try:
+                    stop_meeting()
+                except Exception:  # noqa: BLE001
+                    logger.exception("failed to stop the meeting server")
 
     app = FastAPI(title="MiniClaw2", lifespan=lifespan)
     install_meeting_routes(
@@ -1033,9 +1054,47 @@ def create_app(
         finally:
             app.state.storage_requests -= 1
 
+    def meeting_bearer_authorized(request: Request) -> bool:
+        """A meeting process may call workspace routes with its join token.
+
+        Global meeting tokens carry an empty project claim and may use any
+        project's meeting routes (the user picks the project in conversation).
+        """
+        parts = [part for part in request.url.path.split("/") if part]
+        project_scope: str | None
+        if len(parts) >= 4 and parts[0] == "sessions" and parts[2] == "meeting":
+            if parts[3] == "token":
+                return False
+            project_scope = parts[1]
+        elif len(parts) == 2 and parts[0] == "meeting" and parts[1] == "projects":
+            project_scope = None
+        else:
+            return False
+        header = request.headers.get("authorization", "")
+        if not header.startswith("Bearer "):
+            return False
+        raw_token = header[len("Bearer "):].strip()
+        if not raw_token:
+            return False
+        from .meeting.local_config import load_meeting_local
+        from .meeting.token import TokenError, verify_token
+
+        secret = load_meeting_local(registry.store.root).join_secret
+        if not secret:
+            return False
+        try:
+            verify_token(secret, raw_token, project_id=project_scope)
+        except TokenError:
+            return False
+        return True
+
     @app.middleware("http")
     async def passcode_admission(request: Request, call_next):
-        if passcode_guard is None or is_passcode_exempt(request.url.path):
+        if (
+            passcode_guard is None
+            or is_passcode_exempt(request.url.path)
+            or meeting_bearer_authorized(request)
+        ):
             return await call_next(request)
         if not passcode_guard.has_session(request.cookies.get(SESSION_COOKIE)):
             return JSONResponse(
@@ -1623,6 +1682,27 @@ def create_app(
             raise HTTPException(400, str(exc)) from exc
         return _global_state_payload(registry.store.root)
 
+    @app.put("/global-state/model-presets/order", response_model=dict[str, Any])
+    def reorder_model_presets(req: ReorderModelPresetsRequest) -> dict[str, Any]:
+        registry.store.assert_writable()
+        config = load_global_config(registry.store.root)
+        current_ids = [item.id for item in config.model_presets]
+        if len(req.ids) != len(current_ids) or sorted(req.ids) != sorted(current_ids):
+            raise HTTPException(
+                400, "preset order must be a permutation of configured presets"
+            )
+        by_id = {item.id: item for item in config.model_presets}
+        ordered = [by_id[preset_id] for preset_id in req.ids]
+        try:
+            save_global_config(
+                config.model_copy(update={"model_presets": ordered}),
+                registry.store.root,
+            )
+            registry.store.sync.schedule_commit("reorder model presets")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return _global_state_payload(registry.store.root)
+
     @app.put("/global-state/model-presets/{preset_id}", response_model=dict[str, Any])
     def replace_model_preset(
         preset_id: str,
@@ -1657,32 +1737,9 @@ def create_app(
         config = load_global_config(registry.store.root)
         if not any(item.id == preset_id for item in config.model_presets):
             raise HTTPException(404, f"model preset not found: {preset_id}")
-        if config.defaults.default_model_preset_id == preset_id:
-            raise HTTPException(409, "cannot delete the default model preset")
-        if config.code_review.model_preset_id == preset_id:
-            raise HTTPException(409, "cannot delete the code review model preset")
-        for project in registry.list_projects():
-            nodes = registry.list_nodes(project.id) or []
-            if project.model_preset_id == preset_id or any(
-                node.model_preset_id == preset_id for node in nodes
-            ):
-                raise HTTPException(409, "cannot delete a model preset used by a project")
-        bundled_templates = list_templates(registry.store.root)
-        user_templates = list_user_templates(registry.store.root)
-        # Only bundled templates use the template-level list as a live run
-        # matrix. User templates may still carry a legacy list, but apply-time
-        # model resolution deliberately ignores it in favor of per-node data.
-        matrix_reference = any(
-            preset_id in template.allowed_model_preset_ids
-            for template in bundled_templates
-        )
-        node_reference = any(
-            node.model_preset_id == preset_id
-            for template in [*bundled_templates, *user_templates]
-            for node in template.nodes
-        )
-        if matrix_reference or node_reference:
-            raise HTTPException(409, "cannot delete a model preset used by a template")
+        blocker = _model_preset_delete_blocker(registry, config, preset_id)
+        if blocker is not None:
+            raise HTTPException(409, blocker)
         save_global_config(
             config.model_copy(
                 update={
@@ -1695,6 +1752,160 @@ def create_app(
         )
         registry.store.sync.schedule_commit(f"delete model preset {preset_id}")
         return Response(status_code=204)
+
+    @app.post(
+        "/global-state/model-presets/{preset_id}/duplicate",
+        response_model=dict[str, Any],
+        status_code=201,
+    )
+    def duplicate_model_preset(preset_id: str) -> dict[str, Any]:
+        registry.store.assert_writable()
+        config = load_global_config(registry.store.root)
+        source = next(
+            (item for item in config.model_presets if item.id == preset_id), None
+        )
+        if source is None:
+            raise HTTPException(404, f"model preset not found: {preset_id}")
+        duplicate = _copy_model_preset(
+            source,
+            {item.id for item in config.model_presets},
+            {item.label for item in config.model_presets},
+        )
+        next_presets: list[ModelPreset] = []
+        for item in config.model_presets:
+            next_presets.append(item)
+            if item.id == preset_id:
+                next_presets.append(duplicate)
+        try:
+            save_global_config(
+                config.model_copy(update={"model_presets": next_presets}),
+                registry.store.root,
+            )
+            registry.store.sync.schedule_commit(f"duplicate model preset {preset_id}")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {
+            "state": _global_state_payload(registry.store.root),
+            "preset": duplicate.metadata(),
+        }
+
+    @app.post("/global-state/model-presets/batch", response_model=dict[str, Any])
+    def batch_model_presets(req: BatchModelPresetsRequest) -> dict[str, Any]:
+        registry.store.assert_writable()
+        config = load_global_config(registry.store.root)
+        existing = {item.id: item for item in config.model_presets}
+        seen: set[str] = set()
+        target_ids = [
+            preset_id
+            for preset_id in req.ids
+            if not (preset_id in seen or seen.add(preset_id))
+        ]
+        for preset_id in target_ids:
+            if preset_id not in existing:
+                raise HTTPException(
+                    404, f"model preset not found: {preset_id}"
+                )
+        deleted: list[str] = []
+        updated: list[str] = []
+        created: list[dict[str, str]] = []
+        skipped: list[dict[str, str]] = []
+
+        if req.action == "delete":
+            for preset_id in target_ids:
+                blocker = _model_preset_delete_blocker(
+                    registry, config, preset_id
+                )
+                if blocker is not None:
+                    skipped.append({"id": preset_id, "reason": blocker})
+                else:
+                    deleted.append(preset_id)
+            if deleted:
+                next_presets = [
+                    item for item in config.model_presets if item.id not in deleted
+                ]
+                try:
+                    save_global_config(
+                        config.model_copy(update={"model_presets": next_presets}),
+                        registry.store.root,
+                    )
+                    registry.store.sync.schedule_commit(
+                        f"delete {len(deleted)} model presets"
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+        elif req.action == "set_status":
+            if req.status is None:
+                raise HTTPException(400, "status is required for set_status")
+            targets = set(target_ids)
+            next_presets = []
+            for item in config.model_presets:
+                if item.id not in targets or item.status == req.status:
+                    next_presets.append(item)
+                    continue
+                if req.status == "compatibility":
+                    if item.id == config.defaults.default_model_preset_id:
+                        skipped.append(
+                            {
+                                "id": item.id,
+                                "reason": "cannot deactivate the default model preset",
+                            }
+                        )
+                        next_presets.append(item)
+                        continue
+                    if item.id == config.code_review.model_preset_id:
+                        skipped.append(
+                            {
+                                "id": item.id,
+                                "reason": "cannot deactivate the code review model preset",
+                            }
+                        )
+                        next_presets.append(item)
+                        continue
+                next_presets.append(item.model_copy(update={"status": req.status}))
+                updated.append(item.id)
+            if updated:
+                try:
+                    save_global_config(
+                        config.model_copy(update={"model_presets": next_presets}),
+                        registry.store.root,
+                    )
+                    registry.store.sync.schedule_commit(
+                        f"update status of {len(updated)} model presets"
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+        else:
+            known_ids = {item.id for item in config.model_presets}
+            known_labels = {item.label for item in config.model_presets}
+            targets = set(target_ids)
+            next_presets = []
+            for item in config.model_presets:
+                next_presets.append(item)
+                if item.id not in targets:
+                    continue
+                duplicate = _copy_model_preset(item, known_ids, known_labels)
+                known_ids.add(duplicate.id)
+                known_labels.add(duplicate.label)
+                next_presets.append(duplicate)
+                created.append({"source_id": item.id, "id": duplicate.id})
+            try:
+                save_global_config(
+                    config.model_copy(update={"model_presets": next_presets}),
+                    registry.store.root,
+                )
+                registry.store.sync.schedule_commit(
+                    f"duplicate {len(created)} model presets"
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+
+        return {
+            "state": _global_state_payload(registry.store.root),
+            "deleted": deleted,
+            "updated": updated,
+            "created": created,
+            "skipped": skipped,
+        }
 
     def _require_hook_token(request: Request) -> None:
         auth = request.headers.get("Authorization", "")
@@ -3883,6 +4094,66 @@ def _home_response(layout: HomeLayout) -> HomeLayoutResponse:
     )
 
 
+def _model_preset_delete_blocker(
+    registry: ProjectRegistry,
+    config: GlobalConfig,
+    preset_id: str,
+) -> str | None:
+    if config.defaults.default_model_preset_id == preset_id:
+        return "cannot delete the default model preset"
+    if config.code_review.model_preset_id == preset_id:
+        return "cannot delete the code review model preset"
+    for project in registry.list_projects():
+        nodes = registry.list_nodes(project.id) or []
+        if project.model_preset_id == preset_id or any(
+            node.model_preset_id == preset_id for node in nodes
+        ):
+            return "cannot delete a model preset used by a project"
+    bundled_templates = list_templates(registry.store.root)
+    user_templates = list_user_templates(registry.store.root)
+    # Only bundled templates use the template-level list as a live run
+    # matrix. User templates may still carry a legacy list, but apply-time
+    # model resolution deliberately ignores it in favor of per-node data.
+    matrix_reference = any(
+        preset_id in template.allowed_model_preset_ids
+        for template in bundled_templates
+    )
+    node_reference = any(
+        node.model_preset_id == preset_id
+        for template in [*bundled_templates, *user_templates]
+        for node in template.nodes
+    )
+    if matrix_reference or node_reference:
+        return "cannot delete a model preset used by a template"
+    return None
+
+
+def _copy_model_preset(
+    source: ModelPreset,
+    existing_ids: set[str],
+    existing_labels: set[str],
+) -> ModelPreset:
+    base_id = f"{source.id}-copy"
+    candidate_id = base_id
+    suffix = 2
+    while candidate_id in existing_ids:
+        candidate_id = f"{base_id}-{suffix}"
+        suffix += 1
+    base_label = f"{source.label} (copy)"
+    candidate_label = base_label
+    label_suffix = 2
+    while candidate_label in existing_labels:
+        candidate_label = f"{base_label} {label_suffix}"
+        label_suffix += 1
+    return source.model_copy(
+        update={
+            "id": candidate_id,
+            "label": candidate_label,
+            "is_default": False,
+        }
+    )
+
+
 def _global_state_payload(store_root: Path) -> dict[str, Any]:
     config = load_global_config(store_root)
     # The manager is keyed by the same store root and performs no network IO.
@@ -3956,9 +4227,12 @@ def _session_info(
             and not project.temporary
             and registry.store.read_only_reason is None
         ),
+        can_archive=(
+            project.archived_at is None
+            and registry.store.read_only_reason is None
+        ),
         can_unarchive=(
             project.archived_at is not None
-            and bound_here
             and registry.store.read_only_reason is None
         ),
         root_path=project.root_path if bound_here else "",

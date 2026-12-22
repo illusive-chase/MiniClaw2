@@ -1158,3 +1158,69 @@ class HostPartitionSyncTests(unittest.TestCase):
             self.assertEqual(
                 store_b.read_git_aliases(project_a.id), {"old-b": "new-b"}
             )
+
+
+def test_unbound_host_can_archive_and_unarchive_project() -> None:
+    with tempfile.TemporaryDirectory() as raw:
+        base = Path(raw)
+        source = Store(base / "source-store")
+        project = source.create_project(
+            Project(root_path=str(_repo(base / "source-repo")))
+        )
+        destination = Store(base / "destination-store")
+        shutil.copytree(
+            source.root / "projects" / project.id,
+            destination.root / "projects" / project.id,
+        )
+        registry = ProjectRegistry(destination)
+        with TestClient(create_app(registry)) as client:
+            before = client.get(f"/sessions/{project.id}").json()
+            assert before["bound_here"] is False
+            assert before["read_only"] is True
+            assert before["can_archive"] is True
+            assert before["can_unarchive"] is False
+
+            archived = client.patch(
+                f"/sessions/{project.id}/archive", json={"archived": True}
+            )
+            assert archived.status_code == 200, archived.text
+            assert archived.json()["archived_at"] is not None
+            assert archived.json()["can_archive"] is False
+            assert archived.json()["can_unarchive"] is True
+            assert destination.is_bound_here(project.id) is False
+
+            restored = client.patch(
+                f"/sessions/{project.id}/archive", json={"archived": False}
+            )
+            assert restored.status_code == 200, restored.text
+            assert restored.json()["archived_at"] is None
+            assert restored.json()["can_archive"] is True
+            assert restored.json()["can_unarchive"] is False
+
+
+def test_unbound_host_archive_rejects_queued_work() -> None:
+    with tempfile.TemporaryDirectory() as raw:
+        base = Path(raw)
+        source = Store(base / "source-store")
+        project = source.create_project(
+            Project(root_path=str(_repo(base / "source-repo")))
+        )
+        destination = Store(base / "destination-store")
+        shutil.copytree(
+            source.root / "projects" / project.id,
+            destination.root / "projects" / project.id,
+        )
+        registry = ProjectRegistry(destination)
+        queued = registry.store.create_node(
+            Node(
+                project_id=project.id,
+                model_preset_id=project.model_preset_id,
+                state=NodeState.QUEUED,
+            )
+        )
+        with TestClient(create_app(registry)) as client:
+            response = client.patch(
+                f"/sessions/{project.id}/archive", json={"archived": True}
+            )
+        assert response.status_code == 409
+        assert response.json()["detail"]["busy"] == [queued.id]

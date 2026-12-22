@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from ..models import GateView, LaneInfo, NodeView, PromoteOutcome
+from ..models import GateView, LaneInfo, NodeView, ProjectInfo, PromoteOutcome
 
 TERMINAL_STATES = frozenset({"done", "error", "cancelled"})
 PROMOTED_STATES = frozenset({"queued", "running", "waiting", "awaiting_human_input", "done", "error", "cancelled"})
@@ -61,6 +61,8 @@ class MemoryPort:
 
     def __init__(self) -> None:
         self._projects: set[str] = set()
+        self._project_names: dict[str, str] = {}
+        self._project_archived: dict[str, bool] = {}
         self._lanes: dict[str, dict[str, LaneInfo]] = {}
         self._nodes: dict[str, dict[str, _MemoryNode]] = {}
         self._gates: dict[str, dict[str, GateView]] = {}
@@ -69,8 +71,16 @@ class MemoryPort:
 
     # --- seeding helpers (not part of the port) ---
 
-    def add_project(self, project_id: str) -> None:
+    def add_project(
+        self,
+        project_id: str,
+        *,
+        name: str = "",
+        archived: bool = False,
+    ) -> None:
         self._projects.add(project_id)
+        self._project_names.setdefault(project_id, name or project_id)
+        self._project_archived[project_id] = archived
         self._lanes.setdefault(project_id, {})
         self._nodes.setdefault(project_id, {})
         self._gates.setdefault(project_id, {})
@@ -109,6 +119,17 @@ class MemoryPort:
         self._git_unavailable[project_id] = unavailable
 
     # --- WorkspacePort ---
+
+    async def list_projects(self) -> list[ProjectInfo]:
+        return [
+            ProjectInfo(
+                project_id=project_id,
+                name=self._project_names.get(project_id, project_id),
+                archived=self._project_archived.get(project_id, False),
+                lane_count=len(self._lanes.get(project_id, {})),
+            )
+            for project_id in sorted(self._projects)
+        ]
 
     async def list_lanes(self, project_id: str) -> list[LaneInfo]:
         return list(self._lanes.get(project_id, {}).values())

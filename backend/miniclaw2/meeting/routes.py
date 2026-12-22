@@ -7,6 +7,7 @@ process talks HTTP, never the registry object.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -15,8 +16,18 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .. import contextspace as cs
 from ..domain import Node, NodeState
+from .audio import local_speech
+from .config import MeetingConfig
+from .launcher import (
+    MeetingServerLauncher,
+    default_workspace_url,
+    meeting_host,
+    meeting_port,
+    meeting_runtime_available,
+)
 from .local_config import ensure_join_secret
-from .models import GateView, LaneInfo, NodeView, PromoteOutcome
+from .model_options import meeting_model_catalog
+from .models import GateView, LaneInfo, NodeView, ProjectInfo, PromoteOutcome
 from .token import issue_token
 
 class MeetingCreateDraftRequest(BaseModel):
@@ -95,6 +106,7 @@ def install_meeting_routes(
     *,
     registry: Any,
     require_execution_project: Callable[[str], None],
+    meeting_launcher: Any | None = None,
 ) -> None:
     def project_or_404(sid: str) -> Any:
         project = registry.get_project(sid)
@@ -102,29 +114,148 @@ def install_meeting_routes(
             raise HTTPException(404, "session not found")
         return project
 
-    @app.post("/sessions/{sid}/meeting/token")
-    def meeting_token(sid: str) -> dict[str, Any]:
-        project_or_404(sid)
+    lazy_launcher: dict[str, Any] = {}
+
+    def get_launcher() -> Any:
+        # Store root is resolved only when a meeting is actually requested:
+        # touching registry.store during create_app would initialize the store
+        # before the app's lifespan and fight another process for its lock.
+        if meeting_launcher is not None:
+            return meeting_launcher
+        if "instance" not in lazy_launcher:
+            lazy_launcher["instance"] = MeetingServerLauncher(
+                store_root=registry.store.root
+            )
+        return lazy_launcher["instance"]
+
+    def base_server_url() -> str:
+        if meeting_launcher is not None or os.environ.get(
+            "MINICLAW_MEETING_AUTOSTART", "1"
+        ) != "0":
+            launcher = get_launcher()
+            launcher.ensure_running(workspace_url=default_workspace_url())
+            url = getattr(launcher, "base_url", None)
+            if url:
+                return str(url).rstrip("/")
+        return f"http://{meeting_host()}:{meeting_port()}"
+
+    def stop_launcher() -> None:
+        instance = (
+            meeting_launcher if meeting_launcher is not None
+            else lazy_launcher.pop("instance", None)
+        )
+        stop = getattr(instance, "stop", None)
+        if callable(stop):
+            stop()
+
+    app.state.stop_meeting_server = stop_launcher
+
+    def project_views() -> list[ProjectInfo]:
+        root = cs.contextspace_root(registry.store.root)
+        projects: list[ProjectInfo] = []
+        for project in registry.list_projects():
+            try:
+                lane_count = len(cs.list_project_planspace_ids(project, root))
+            except Exception:  # noqa: BLE001 - project metadata is advisory
+                lane_count = 0
+            projects.append(ProjectInfo(
+                project_id=project.id,
+                name=project.name or project.id,
+                archived=project.archived_at is not None,
+                lane_count=lane_count,
+            ))
+        return sorted(projects, key=lambda item: item.name.casefold())
+
+    def issue_meeting_join(project_id: str) -> dict[str, Any]:
         secret = ensure_join_secret(registry.store.root)
         from secrets import token_urlsafe
 
+        try:
+            server_url = base_server_url()
+        except Exception as exc:  # noqa: BLE001 - surfaced to the UI
+            raise HTTPException(
+                503, f"meeting server is unavailable: {exc}"
+            ) from exc
         meeting_id = f"m_{token_urlsafe(8)}"
         ttl = 900.0
         token, expires_at = issue_token(
             secret,
             meeting_id=meeting_id,
-            project_id=sid,
+            project_id=project_id,
             ttl_seconds=ttl,
         )
-        host = "127.0.0.1"
-        port = 8765
+        ws_url = server_url.replace("http://", "ws://", 1) + "/v1/session"
+        default_config = MeetingConfig()
         return {
             "meeting_id": meeting_id,
-            "ws_url": f"ws://{host}:{port}/ws",
-            "meeting_server": f"http://{host}:{port}",
+            "project_id": project_id,
+            "ws_url": ws_url,
+            "meeting_server": server_url,
             "join_token": token,
             "expires_at": expires_at,
-            "ice_servers": [],
+            "protocol": "openskydive-v1",
+            "audio_rate": default_config.speech.audio_rate,
+            "speech": {
+                "stt": default_config.speech.stt,
+                "models": local_speech.catalog(
+                    runtime=meeting_runtime_available()
+                ),
+            },
+            "models": model_catalog_payload(),
+        }
+
+    @app.post("/meeting/token")
+    def global_meeting_token() -> dict[str, Any]:
+        """Issue a project-agnostic meeting token (the user picks project/lane)."""
+        return issue_meeting_join("")
+
+    def model_catalog_payload() -> dict[str, Any]:
+        try:
+            catalog = meeting_model_catalog(store_root=registry.store.root)
+        except ValueError as exc:
+            raise HTTPException(503, f"model presets are unavailable: {exc}") from exc
+        return catalog.model_dump()
+
+    @app.get("/meeting/models")
+    def global_meeting_models() -> dict[str, Any]:
+        """Predefined brain providers, each with its selectable model presets."""
+        return model_catalog_payload()
+
+    @app.get("/meeting/speech-models")
+    def global_meeting_speech_models() -> dict[str, Any]:
+        config = MeetingConfig()
+        return {
+            "default_stt": config.speech.stt,
+            "models": local_speech.catalog(
+                runtime=meeting_runtime_available()
+            ),
+            "models_root": str(local_speech.models_root()),
+        }
+
+    @app.get("/meeting/projects", response_model=list[ProjectInfo])
+    def global_meeting_projects() -> list[ProjectInfo]:
+        return project_views()
+
+    @app.post("/sessions/{sid}/meeting/token")
+    def meeting_token(sid: str) -> dict[str, Any]:
+        project_or_404(sid)
+        return issue_meeting_join(sid)
+
+    @app.get("/sessions/{sid}/meeting/models")
+    def meeting_models(sid: str) -> dict[str, Any]:
+        project_or_404(sid)
+        return model_catalog_payload()
+
+    @app.get("/sessions/{sid}/meeting/speech-models")
+    def meeting_speech_models(sid: str) -> dict[str, Any]:
+        project_or_404(sid)
+        config = MeetingConfig()
+        return {
+            "default_stt": config.speech.stt,
+            "models": local_speech.catalog(
+                runtime=meeting_runtime_available()
+            ),
+            "models_root": str(local_speech.models_root()),
         }
 
     @app.get("/sessions/{sid}/meeting/lanes", response_model=list[LaneInfo])
