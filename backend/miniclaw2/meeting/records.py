@@ -27,6 +27,7 @@ from .config import Language
 Role = Literal["user", "agent"]
 Modality = Literal["text", "voice"]
 VoiceStatus = Literal["transcribing", "done", "error"]
+TranscriptSource = Literal["web", "wecom"]
 
 
 class TranscriptRecord(BaseModel):
@@ -46,6 +47,8 @@ class TranscriptRecord(BaseModel):
     audio: str = ""
     duration_ms: int = 0
     interrupted: bool = False
+    #: Which client the record came from; ``wecom`` marks a WeCom relay input.
+    source: TranscriptSource = "web"
 
 
 def new_record_id() -> str:

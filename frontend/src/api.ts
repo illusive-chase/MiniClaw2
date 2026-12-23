@@ -56,6 +56,7 @@ import type {
   WecomRegistration,
   WecomSettingsPatch,
   WecomStatus,
+  MeetingRelayStatus,
   GateRelayUpdated,
   CodeAnalysis,
   CodeFile,
@@ -486,6 +487,32 @@ export async function reconnectWecom(): Promise<WecomStatus> {
 export async function unbindWecom(): Promise<WecomStatus> {
   const res = await fetch("/wecom/binding", { method: "DELETE" });
   if (!res.ok) throw new ApiError("unbindWecom", res.status, await readErrorDetail(res));
+  return res.json();
+}
+
+export async function getMeetingRelayStatus(): Promise<MeetingRelayStatus> {
+  const res = await fetch("/meeting/relay/status");
+  if (!res.ok) throw new ApiError("getMeetingRelayStatus", res.status, await readErrorDetail(res));
+  return res.json();
+}
+
+export async function attachMeetingRelay(meetingId: string): Promise<MeetingRelayStatus> {
+  const res = await fetch("/meeting/relay/attach", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ meeting_id: meetingId }),
+  });
+  if (!res.ok) throw new ApiError("attachMeetingRelay", res.status, await readErrorDetail(res));
+  return res.json();
+}
+
+export async function detachMeetingRelay(meetingId?: string): Promise<MeetingRelayStatus> {
+  const res = await fetch("/meeting/relay/detach", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(meetingId ? { meeting_id: meetingId } : {}),
+  });
+  if (!res.ok) throw new ApiError("detachMeetingRelay", res.status, await readErrorDetail(res));
   return res.json();
 }
 

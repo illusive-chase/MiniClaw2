@@ -23,6 +23,7 @@ from ..config import MeetingConfig
 from ..history import MeetingHistoryStore, MeetingJournal
 from ..ports import WorkspacePort
 from ..protocol import ErrorEvent, encode_envelope
+from ..relay import RelaySink, RelayTarget
 from ..session import MeetingConnection, engine_config_problems
 from ..token import TokenError, instance_fingerprint
 from .sessions import SessionRegistry
@@ -38,6 +39,20 @@ class MeetingUpdateRequest(BaseModel):
     language: str | None = None
     stt: str | None = None
     tts: str | None = None
+
+
+class RelayAttachRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    callback_url: str
+    relay_token: str
+
+
+class RelayInputRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    source: str = "wecom"
 
 
 async def _close_socket(websocket: WebSocket, code: int, reason: str) -> None:
@@ -64,6 +79,7 @@ def create_meeting_app(
     tts: TTS | None = None,
     store_root: Path | None = None,
     workspace_url: str | None = None,
+    relay_sender: Any | None = None,
 ) -> FastAPI:
     app = FastAPI(title="MiniClaw2 Meeting")
     # The meeting brain's Claude/TClaude backend is the same PTY native
@@ -87,6 +103,8 @@ def create_meeting_app(
         MeetingHistoryStore.for_store(store_root) if store_root is not None else None
     )
     journals: dict[str, MeetingJournal] = {}
+    # WeCom relay sinks, one per meeting that attached; memory only.
+    relays: dict[str, RelaySink] = {}
     if history is not None:
         # A fresh meeting process has no live connections: meetings left
         # "live" by a previous process were cut off, not still running.
@@ -165,6 +183,76 @@ def create_meeting_app(
             "meeting_id": session.meeting_id,
             "records": session.records.snapshot(),
         }
+
+    def _relay_sink(meeting_id: str) -> RelaySink:
+        sink = relays.get(meeting_id)
+        if sink is None:
+            sink = RelaySink(meeting_id, sender=relay_sender)
+            relays[meeting_id] = sink
+        return sink
+
+    @app.post("/meetings/{meeting_id}/relay/attach")
+    async def relay_attach(
+        meeting_id: str,
+        req: RelayAttachRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        claims = authorize(authorization)
+        if claims.meeting_id != meeting_id:
+            raise HTTPException(401, "token does not belong to this meeting")
+        session = registry.ensure_for_claims(claims, default_config)
+        if session.status == "ended":
+            raise HTTPException(410, "meeting ended")
+        _relay_sink(meeting_id).attach(RelayTarget(
+            callback_url=req.callback_url, relay_token=req.relay_token
+        ))
+        return {"ok": True, "meeting_id": meeting_id, "attached": True}
+
+    @app.post("/meetings/{meeting_id}/relay/detach")
+    async def relay_detach(
+        meeting_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        claims = authorize(authorization)
+        if claims.meeting_id != meeting_id:
+            raise HTTPException(401, "token does not belong to this meeting")
+        # Keep the sink object: a live connection still holds it, and
+        # detaching only clears its target.
+        sink = relays.get(meeting_id)
+        if sink is not None:
+            sink.detach()
+        return {"ok": True, "meeting_id": meeting_id, "attached": False}
+
+    @app.get("/meetings/{meeting_id}/relay")
+    async def relay_status(
+        meeting_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        claims = authorize(authorization)
+        if claims.meeting_id != meeting_id:
+            raise HTTPException(401, "token does not belong to this meeting")
+        sink = relays.get(meeting_id)
+        return {"attached": bool(sink is not None and sink.attached), "meeting_id": meeting_id}
+
+    @app.post("/meetings/{meeting_id}/relay/input")
+    async def relay_input(
+        meeting_id: str,
+        req: RelayInputRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        claims = authorize(authorization)
+        if claims.meeting_id != meeting_id:
+            raise HTTPException(401, "token does not belong to this meeting")
+        session = registry.ensure_for_claims(claims, default_config)
+        if session.status == "ended":
+            raise HTTPException(410, "meeting ended")
+        connection = connections.get(meeting_id)
+        if connection is None or connection.ended:
+            raise HTTPException(409, "meeting is not connected")
+        accepted = await connection.receive_relay_input(req.text, req.source)
+        if not accepted:
+            raise HTTPException(400, "empty text")
+        return {"ok": True, "meeting_id": meeting_id}
 
     @app.patch("/meetings/{meeting_id}")
     async def update_meeting(
@@ -277,6 +365,7 @@ def create_meeting_app(
                 send_event=send_event,
                 send_media=send_media,
                 journal=journal_for(claims.meeting_id, session.created_at),
+                relay_sink=_relay_sink(claims.meeting_id),
             )
         except Exception as exc:  # noqa: BLE001 - report over the wire
             envelope = encode_envelope(
@@ -343,6 +432,9 @@ def create_meeting_app(
             if end_requested:
                 registry.end(claims.meeting_id)
                 finish_journal(claims.meeting_id, "ended")
+                sink = relays.pop(claims.meeting_id, None)
+                if sink is not None:
+                    await sink.close()
             elif claims.meeting_id not in connections:
                 finish_journal(claims.meeting_id, "disconnected")
 
@@ -362,6 +454,9 @@ def create_meeting_app(
             minutes = connection.minutes().model_dump()
         session = registry.end(meeting_id)
         finish_journal(meeting_id, "ended")
+        sink = relays.pop(meeting_id, None)
+        if sink is not None:
+            await sink.close()
         if websocket is not None:
             # Closing the socket wakes the session handler out of receive().
             await _close_socket(websocket, 4410, "meeting ended")

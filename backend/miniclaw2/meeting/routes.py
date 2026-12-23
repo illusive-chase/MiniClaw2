@@ -11,12 +11,13 @@ import os
 from collections.abc import Callable
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import contextspace as cs
 from ..domain import Node, NodeState
+from ..meeting_relay import MeetingRelayError, MeetingRelayHub
 from .audio import local_speech
 from .config import MeetingConfig
 from .history import MeetingHistoryStore
@@ -56,6 +57,25 @@ class MeetingResolveGateRequest(BaseModel):
 
     allow: bool = False
     message: str = ""
+
+
+class MeetingRelayAttachRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    meeting_id: str
+
+
+class MeetingRelayDetachRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    meeting_id: str | None = None
+
+
+class MeetingRelayEventRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    meeting_id: str = ""
+    event: dict[str, Any] = Field(default_factory=dict)
 
 
 def node_view(node: Node) -> NodeView:
@@ -109,6 +129,7 @@ def install_meeting_routes(
     registry: Any,
     require_execution_project: Callable[[str], None],
     meeting_launcher: Any | None = None,
+    wecom: Any | None = None,
 ) -> None:
     def project_or_404(sid: str) -> Any:
         project = registry.get_project(sid)
@@ -151,6 +172,57 @@ def install_meeting_routes(
             stop()
 
     app.state.stop_meeting_server = stop_launcher
+
+    from ..meeting.launcher import default_workspace_url
+    relay_hub = (
+        MeetingRelayHub(
+            registry=registry,
+            wecom=wecom,
+            server_url=base_server_url,
+            callback_base_url=default_workspace_url,
+        )
+        if wecom is not None
+        else None
+    )
+    app.state.meeting_relay = relay_hub
+
+    def relay_or_503() -> MeetingRelayHub:
+        if relay_hub is None:
+            raise HTTPException(503, "meeting relay is unavailable")
+        return relay_hub
+
+    @app.post("/meeting/relay/attach")
+    async def meeting_relay_attach(req: MeetingRelayAttachRequest) -> dict[str, Any]:
+        hub = relay_or_503()
+        try:
+            return await hub.attach(req.meeting_id)
+        except MeetingRelayError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+
+    @app.post("/meeting/relay/detach")
+    async def meeting_relay_detach(req: MeetingRelayDetachRequest) -> dict[str, Any]:
+        hub = relay_or_503()
+        return await hub.detach(req.meeting_id)
+
+    @app.get("/meeting/relay/status")
+    async def meeting_relay_status() -> dict[str, Any]:
+        hub = relay_or_503()
+        return await hub.status()
+
+    @app.post("/meeting/relay/{meeting_id}/event")
+    async def meeting_relay_event(
+        meeting_id: str,
+        req: MeetingRelayEventRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        hub = relay_or_503()
+        token = ""
+        if authorization and authorization.startswith("Bearer "):
+            token = authorization[len("Bearer "):].strip()
+        try:
+            return await hub.handle_event(meeting_id, req.event, token)
+        except MeetingRelayError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
 
     def project_views() -> list[ProjectInfo]:
         root = cs.contextspace_root(registry.store.root)

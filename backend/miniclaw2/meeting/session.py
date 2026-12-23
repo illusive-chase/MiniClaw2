@@ -188,6 +188,7 @@ class MeetingConnection:
         send_event: EventSender | None = None,
         send_media: MediaSender | None = None,
         journal: MeetingJournal | None = None,
+        relay_sink: Any | None = None,
     ) -> None:
         self.session_id = session_id
         self.meeting_id = meeting_id
@@ -203,6 +204,9 @@ class MeetingConnection:
         self._send_event_raw = send_event or _noop_event
         self._send_media_raw = send_media or _noop_media
         self._send_lock = asyncio.Lock()
+        # Optional WeCom relay: the sink offers every emitted envelope to the
+        # main app without ever slowing the meeting down.
+        self._relay_sink = relay_sink
 
         self.coordinator = MeetingCoordinator(
             port,
@@ -275,6 +279,11 @@ class MeetingConnection:
         )
         async with self._send_lock:
             await self._send_event_raw(envelope)
+        if self._relay_sink is not None:
+            try:
+                self._relay_sink.submit(envelope)
+            except Exception:  # noqa: BLE001 - relay never breaks the meeting
+                logger.debug("meeting relay submit failed", exc_info=True)
 
     async def _emit_error(
         self, code: str, message: str, utterance_id: str = ""
@@ -516,6 +525,20 @@ class MeetingConnection:
             return
         await self._start_turn(text)
 
+    async def receive_relay_input(self, text: str, source: str = "wecom") -> bool:
+        """Input from the WeCom relay, recorded like a web text input.
+
+        Returns ``False`` when the text is empty (nothing was recorded).
+        """
+        text = (text or "").strip()
+        if not text:
+            return False
+        await self._record_input(role="user", modality="text", text=text, source=source)
+        if self.paused:
+            return True
+        await self._start_turn(text)
+        return True
+
     async def _handle_audio_end(self, message: InputAudioEndMessage) -> None:
         utterance_id = message.utterance_id or ""
         if self._audio_overflow:
@@ -676,10 +699,17 @@ class MeetingConnection:
             audio=record.audio,
             duration_ms=record.duration_ms,
             interrupted=record.interrupted,
+            source=record.source,
         ))
 
     async def _record_input(
-        self, *, role: str, modality: str, text: str, utterance_id: str = ""
+        self,
+        *,
+        role: str,
+        modality: str,
+        text: str,
+        utterance_id: str = "",
+        source: str = "web",
     ) -> TranscriptRecord:
         record = self.records.append(
             role=role,  # type: ignore[arg-type]
@@ -688,6 +718,7 @@ class MeetingConnection:
             ts=time.time(),
             language=self.config.language,
             utterance_id=utterance_id,
+            source=source,  # type: ignore[arg-type]
         )
         await self._emit_record(record)
         return record

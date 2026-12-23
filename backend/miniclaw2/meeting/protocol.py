@@ -215,6 +215,8 @@ class LiveTranscriptEvent(_Message):
     audio: str = ""
     duration_ms: int = 0
     interrupted: bool = False
+    #: Which client the record came from; ``wecom`` marks a WeCom relay input.
+    source: Literal["web", "wecom"] = "web"
 
 
 class SayEvent(_Message):

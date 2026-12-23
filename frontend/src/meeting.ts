@@ -111,6 +111,8 @@ export type MeetingTranscriptItem = {
   error?: string;
   /** An agent reply cut short by an interrupt. */
   interrupted?: boolean;
+  /** Which client the input came from; ``wecom`` is a WeCom relay message. */
+  source?: "web" | "wecom";
 };
 
 export type MeetingActionStatus = "ok" | "pending" | "rejected" | "error";
@@ -617,6 +619,7 @@ export function reduceMeetingEvent(state: MeetingState, event: MeetingEnvelope):
           status,
           error: str(data.error) || (status === "error" ? current?.error : undefined) || undefined,
           interrupted: bool(data.interrupted, current?.interrupted ?? false) || undefined,
+          source: data.source === "wecom" ? "wecom" : "web",
         };
       };
       if (utteranceId) {
@@ -920,6 +923,7 @@ export function parseMeetingHistoryDetail(value: unknown): MeetingHistoryDetail 
       status,
       error: error || undefined,
       interrupted: bool(record.interrupted) || undefined,
+      source: record.source === "wecom" ? "wecom" : "web",
     });
   }
   const actions = (Array.isArray(data.actions) ? data.actions : [])

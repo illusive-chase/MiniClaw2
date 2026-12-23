@@ -46,6 +46,7 @@ export function MeetingTimeline({
           >
             <div className="mb-0.5 text-[10px] text-ink-subtle">
               {item.role === "user" ? "你" : "助手"} · {item.modality === "voice" ? "语音" : "文字"}
+              {item.source === "wecom" ? " · 企微" : ""}
               {!item.final && !isVoice ? " · 生成中" : ""}
               {item.interrupted ? " · 已打断" : ""}
             </div>

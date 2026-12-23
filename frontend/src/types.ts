@@ -1110,6 +1110,16 @@ export type WecomStatus = {
   registration: WecomRegistration | null;
 };
 
+/** Meeting × WeCom relay state, from ``GET /meeting/relay/status``. */
+export type MeetingRelayStatus = {
+  attached: boolean;
+  meeting_id: string | null;
+  bound_userid: string | null;
+  connection: string;
+  available: boolean;
+  reason: string;
+};
+
 export type WecomSettingsPatch = Partial<{
   enabled: boolean;
   bot_id: string;

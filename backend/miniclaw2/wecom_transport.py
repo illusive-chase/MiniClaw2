@@ -92,6 +92,8 @@ class IncomingMessage:
     text: str
     #: Every string in the quoted message, when the user replied by quoting.
     quote_text: str | None = None
+    #: Transcribed text of a voice message (WeCom sends the transcript).
+    voice_text: str = ""
 
 
 @dataclass
@@ -154,6 +156,7 @@ def parse_card_event(req_id: str, body: dict[str, Any]) -> CardEvent | None:
 def parse_message(body: dict[str, Any]) -> IncomingMessage:
     sender = body.get("from") if isinstance(body.get("from"), dict) else {}
     text = body.get("text") if isinstance(body.get("text"), dict) else {}
+    voice = body.get("voice") if isinstance(body.get("voice"), dict) else {}
     quote = body.get("quote")
     quote_text = "\n".join(_strings(quote)) if isinstance(quote, dict) else None
     return IncomingMessage(
@@ -162,6 +165,7 @@ def parse_message(body: dict[str, Any]) -> IncomingMessage:
         msgtype=body.get("msgtype"),
         text=str(text.get("content") or ""),
         quote_text=quote_text,
+        voice_text=str(voice.get("content") or voice.get("text") or ""),
     )
 
 

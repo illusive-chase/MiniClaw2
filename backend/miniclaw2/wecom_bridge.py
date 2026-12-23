@@ -87,6 +87,8 @@ FAREWELL_TIMEOUT_SECONDS = 3.0
 PushState = Literal["open", "scheduled", "sending", "sent", "failed"]
 TransportFactory = Callable[[WecomConfig], WecomTransport]
 Resolution = Literal["resolved", "pending", "lost"]
+#: A plain (unquoted) message listener; ``True`` means it consumed the message.
+MessageListener = Callable[[IncomingMessage], Awaitable[bool]]
 
 
 class WecomBridgeError(Exception):
@@ -222,6 +224,8 @@ class WecomBridge:
         self._registration: _Registration | None = None
         self._last_hint_at = 0.0
         self._tasks: set[asyncio.Task[Any]] = set()
+        #: Listeners offered plain (unquoted) messages from the bound user.
+        self._message_listeners: list[MessageListener] = []
         #: Bumped whenever this host stops pushing from its bot (unbind, switch).
         self._epoch = 0
 
@@ -664,18 +668,30 @@ class WecomBridge:
         bound = self.config.bound_userid
         if not bound or message.userid != bound or message.chattype != "single":
             return
-        if message.msgtype != "text":
+        if message.msgtype == "text":
+            text = message.text.strip()
+        elif message.msgtype == "voice":
+            text = message.voice_text.strip()
+        else:
             return
-        text = message.text.strip()
-        if not text:
+        if not text and message.msgtype != "voice":
+            return
+        if not text and message.quote_text is not None:
             return
         markers = cards.find_markers(message.quote_text or "")
         if not markers:
             if message.quote_text is not None:
                 await self._deliver(cards.unrecognized_quote_markdown())
-            else:
-                # Never guess which question a plain message answers.
-                await self._maybe_hint()
+                return
+            # Plain messages go to listeners first (meeting relay); when none
+            # consumes it, it is a message the gate never guesses an answer for.
+            for listener in list(self._message_listeners):
+                try:
+                    if await listener(message):
+                        return
+                except Exception:  # noqa: BLE001 - one listener never blocks the rest
+                    logger.exception("wecom message listener failed")
+            await self._maybe_hint()
             return
         target, reply = self._match_quote(markers)
         if target is None:
@@ -1026,6 +1042,40 @@ class WecomBridge:
             for gate_id, push in self._open.items()
             if push.notice.project_id == project_id and push.event is not None
         }
+
+    # ---- plain messages (e.g. the meeting relay) ----
+
+    def add_message_listener(self, listener: MessageListener) -> None:
+        if listener not in self._message_listeners:
+            self._message_listeners.append(listener)
+
+    def remove_message_listener(self, listener: MessageListener) -> None:
+        try:
+            self._message_listeners.remove(listener)
+        except ValueError:
+            pass
+
+    def can_relay(self) -> tuple[bool, str]:
+        """Whether a meeting relay may attach: connected and bound."""
+        if not self._owner:
+            return False, "这个后端进程不是本机存储的运行时属主"
+        config = self.config
+        if not config.has_credentials:
+            return False, "请先在企业微信设置里创建并绑定机器人"
+        if self._transport is None or self._connection != "connected":
+            state = self._connection or "off"
+            if state == "kicked":
+                return False, "企业微信连接已被别处顶掉，请重新连接"
+            return False, "企业微信长连接尚未建立，请先在设置中把远程回答通道设为企业微信"
+        if not config.bound_userid:
+            return False, "此主机还没有认领机器人，请先发送配对码完成绑定"
+        return True, ""
+
+    async def send_markdown_to_bound(self, content: str) -> str | None:
+        """Send one markdown message to the bound user; returns the error, if any."""
+        if not self._can_send():
+            return "企业微信未连接或尚未绑定"
+        return await self._deliver(content)
 
     # ---- internals ----
 

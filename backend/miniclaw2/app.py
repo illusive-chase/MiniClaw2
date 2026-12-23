@@ -990,6 +990,12 @@ def create_app(
                 await remote.stop()
             except Exception:  # noqa: BLE001
                 logger.exception("failed to stop the remote-answer bridge")
+            relay_hub = getattr(_app.state, "meeting_relay", None)
+            if relay_hub is not None:
+                try:
+                    await relay_hub.aclose()
+                except Exception:  # noqa: BLE001
+                    logger.exception("failed to close the meeting relay")
             close_remote_transports = getattr(
                 registry, "close_remote_transports", None
             )
@@ -1011,6 +1017,7 @@ def create_app(
         app,
         registry=registry,
         require_execution_project=require_execution_project,
+        wecom=wecom,
     )
     app.state.storage_error = None
     app.state.storage_syncing = False
@@ -1069,6 +1076,30 @@ def create_app(
             project_scope = parts[1]
         elif len(parts) == 2 and parts[0] == "meeting" and parts[1] == "projects":
             project_scope = None
+        elif (
+            len(parts) == 4
+            and parts[0] == "meeting"
+            and parts[1] == "relay"
+            and parts[3] == "event"
+        ):
+            # Meeting -> main relay callback: the relay token names its meeting.
+            header = request.headers.get("authorization", "")
+            if not header.startswith("Bearer "):
+                return False
+            raw_token = header[len("Bearer "):].strip()
+            if not raw_token:
+                return False
+            from .meeting.local_config import load_meeting_local
+            from .meeting.token import TokenError, verify_token
+
+            secret = load_meeting_local(registry.store.root).join_secret
+            if not secret:
+                return False
+            try:
+                verify_token(secret, raw_token, meeting_id=parts[2])
+            except TokenError:
+                return False
+            return True
         else:
             return False
         header = request.headers.get("authorization", "")

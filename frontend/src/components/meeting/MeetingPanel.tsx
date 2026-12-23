@@ -18,14 +18,19 @@ import {
   X,
 } from "lucide-react";
 
-import { listMeetingGates } from "../../api";
+import {
+  attachMeetingRelay,
+  detachMeetingRelay,
+  getMeetingRelayStatus,
+  listMeetingGates,
+} from "../../api";
 import {
   formatSpeechProgress,
   meetingCatalogFromPresets,
   meetingModelOptions,
   type MeetingGateInfo,
 } from "../../meeting";
-import type { ModelPreset } from "../../types";
+import type { MeetingRelayStatus, ModelPreset } from "../../types";
 import { useMeetingSession } from "../../useMeetingSession";
 import { DraftCard } from "./DraftCard";
 import { MeetingHistoryView } from "./MeetingHistoryView";
@@ -75,6 +80,9 @@ export function MeetingPanel({
   const [gates, setGates] = useState<MeetingGateInfo[]>([]);
   const [showHistory, setShowHistory] = useState(false);
   const [showReadOnly, setShowReadOnly] = useState(false);
+  const [relay, setRelay] = useState<MeetingRelayStatus | null>(null);
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [relayError, setRelayError] = useState("");
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const sttTouchedRef = useRef(false);
   const composingRef = useRef(false);
@@ -109,6 +117,41 @@ export function MeetingPanel({
       window.clearInterval(timer);
     };
   }, [activeProjectId, state.phase]);
+
+  useEffect(() => {
+    if (state.phase !== "live" || !state.meetingId) {
+      setRelay(null);
+      return;
+    }
+    let cancelled = false;
+    const load = () => {
+      void getMeetingRelayStatus()
+        .then((status) => {
+          if (!cancelled) setRelay(status);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [state.phase, state.meetingId]);
+
+  const toggleRelay = () => {
+    if (relayBusy || !state.meetingId) return;
+    setRelayBusy(true);
+    setRelayError("");
+    const action = relay?.attached
+      ? detachMeetingRelay(state.meetingId)
+      : attachMeetingRelay(state.meetingId);
+    void action
+      .then((status) => setRelay(status))
+      .catch((error: unknown) => {
+        setRelayError(error instanceof Error ? error.message : "企微同步操作失败");
+        return getMeetingRelayStatus().then(setRelay).catch(() => undefined);
+      })
+      .finally(() => setRelayBusy(false));
+  };
 
   useEffect(() => {
     if (showHistory) return;
@@ -169,6 +212,35 @@ export function MeetingPanel({
           )}
         </div>
         <div className="flex items-center gap-0.5">
+          {phase === "live" && (
+            <button
+              type="button"
+              onClick={toggleRelay}
+              disabled={relayBusy || !relay?.available}
+              className={
+                "inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] transition hover:bg-surface-sunken " +
+                (relay?.attached
+                  ? "bg-brand-soft text-brand-ink"
+                  : "text-ink-muted hover:text-ink") +
+                (relay && !relay.available ? " cursor-not-allowed opacity-50" : "")
+              }
+              title={
+                relay?.attached
+                  ? "关闭企微同步"
+                  : relay && !relay.available
+                    ? relay.reason || "企业微信未就绪"
+                    : "开启企微同步"
+              }
+              aria-pressed={Boolean(relay?.attached)}
+            >
+              {relayBusy ? (
+                <LoaderCircle size={13} className="animate-spin" />
+              ) : (
+                <Send size={13} />
+              )}
+              {relay?.attached ? "企微同步中" : "企微同步"}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowHistory(!showHistory)}
@@ -193,6 +265,12 @@ export function MeetingPanel({
           </button>
         </div>
       </div>
+
+      {relayError && (
+        <div className="border-b border-line px-3 py-1.5 text-[11px] text-state-error">
+          {relayError}
+        </div>
+      )}
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3">
         {showHistory && (
