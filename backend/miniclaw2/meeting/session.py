@@ -878,6 +878,10 @@ class MeetingConnection:
         self.agent.language = committed.language
 
         if new_backend is not None:
+            # Stop the in-flight turn on the old backend before swapping, so
+            # a late reply from the old model can never execute tools or be
+            # continued by the new one.
+            await self._cancel_turn()
             previous_backend = self._backend
             self._backend = new_backend
             self.agent.set_backend(new_backend)
@@ -1096,6 +1100,14 @@ class MeetingConnection:
             logger.exception("meeting agent turn failed")
             await self._emit_error("agent", str(exc)[:300])
             await self.emit(LiveActivityEvent(who="agent", active=False))
+            return
+
+        if result.cancelled:
+            await self._finalize_partial(record_id, spoken_parts, language)
+            await self._emit_tool_events(result.tool_results)
+            await self.emit(LiveActivityEvent(
+                who="agent", active=False, interrupted=True
+            ))
             return
 
         final_text = (result.spoken or "").strip()

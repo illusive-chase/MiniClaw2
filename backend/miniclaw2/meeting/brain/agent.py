@@ -60,7 +60,15 @@ def effort_for_level(level: EffortLevel | str) -> str:
 
 @dataclass(frozen=True)
 class AgentChunk:
-    kind: Literal["text", "error"]
+    """One item from a backend turn stream.
+
+    ``kind`` is ``"text"`` for streamed assistant text, ``"error"`` for a
+    failure, and exactly one terminal marker per turn: ``"done"`` on success
+    or ``"cancelled"`` when the provider reported the turn was interrupted.
+    Trailing tool lines are only parsed after ``"done"``.
+    """
+
+    kind: Literal["text", "error", "done", "cancelled"]
     text: str = ""
 
 
@@ -95,6 +103,7 @@ class FakeAgentBackend:
                 yield AgentChunk("text", reply[index:index + self.chunk_size])
         elif reply:
             yield AgentChunk("text", reply)
+        yield AgentChunk("done")
 
     async def close(self) -> None:
         self.closed = True
@@ -171,6 +180,10 @@ class ClaudeNativeBackend:
                     )
                     return
                 elif event.kind == "done":
+                    if getattr(event, "final_state", None) == "cancelled":
+                        yield AgentChunk("cancelled")
+                    else:
+                        yield AgentChunk("done")
                     return
         except ClaudeNativeError as exc:
             yield AgentChunk("error", str(exc))
@@ -239,6 +252,8 @@ class CodexAppServerBackend:
     """
 
     model: str = ""
+    model_provider: str | None = None
+    service_tier: str | None = None
     binary: str = "codex"
     name: str = "codex"
     store_root: Path | None = None
@@ -269,6 +284,10 @@ class CodexAppServerBackend:
                 }
                 if self.model:
                     thread_params["model"] = self.model
+                if self.model_provider:
+                    thread_params["modelProvider"] = self.model_provider
+                if self.service_tier:
+                    thread_params["serviceTier"] = self.service_tier
                 if system_prompt:
                     thread_params["developerInstructions"] = system_prompt
                 started = await client.request("thread/start", thread_params)
@@ -319,6 +338,10 @@ class CodexAppServerBackend:
                             yield AgentChunk(
                                 "error", str(detail or "codex turn failed")
                             )
+                        elif status == "interrupted":
+                            yield AgentChunk("cancelled")
+                        else:
+                            yield AgentChunk("done")
                         return
                     if method == "error":
                         raw = params.get("error") or {}
@@ -557,8 +580,10 @@ class AgyAcpBackend:
             result = result if isinstance(result, dict) else {}
             stop_reason = result.get("stopReason")
             if stop_reason == "cancelled":
+                yield AgentChunk("cancelled")
                 return
             if stop_reason in {"end_turn", None}:
+                yield AgentChunk("done")
                 return
             yield AgentChunk("error", f"agy turn stopped: {stop_reason}")
             return
@@ -656,6 +681,10 @@ def build_agent_backend(
         raise AgentBackendError(
             f"cannot resolve meeting agent model preset {preset_id!r}: {exc}"
         ) from exc
+    if preset.status != "active":
+        raise AgentBackendError(
+            f"meeting agent cannot use compatibility-only preset {preset_id!r}"
+        )
     provider = preset.provider
     if provider in ("claude", "tclaude"):
         binary = os.environ.get(f"MINICLAW_{provider.upper()}_BIN") or None
@@ -669,6 +698,8 @@ def build_agent_backend(
         binary = os.environ.get("MINICLAW_CODEX_BIN") or "codex"
         return CodexAppServerBackend(
             model=preset.model,
+            model_provider=preset.model_provider,
+            service_tier=preset.service_tier,
             binary=binary,
             store_root=store_root,
         )
@@ -690,6 +721,7 @@ class AgentTurnResult:
     tool_calls: list[ToolCall] = field(default_factory=list)
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
+    cancelled: bool = False
 
 
 class MeetingAgent:
@@ -768,12 +800,18 @@ class MeetingAgent:
             if on_text is not None:
                 await on_text(chunk_text)
 
+        cancelled = False
+        # One utterance stays on the backend it started with: a model switch
+        # mid-turn must never hand the same prompt and tool results to a
+        # second provider.
+        backend = self.backend
         try:
             for round_index in range(self.max_tool_rounds + 1):
                 parser = ToolProtocolParser()
                 round_parts: list[str] = []
                 round_calls: list[ToolCall] = []
                 result_start = len(tool_results)
+                terminal: str | None = None
 
                 async def round_emit(chunk_text: str) -> None:
                     if chunk_text:
@@ -806,7 +844,7 @@ class MeetingAgent:
                         elif kind == "tool_error":
                             tool_results.append({"name": None, "error": payload})
 
-                stream = self.backend.stream_turn(
+                stream = backend.stream_turn(
                     system_prompt=self.system_prompt(),
                     prompt=prompt,
                     effort=self.provider_effort,
@@ -814,9 +852,28 @@ class MeetingAgent:
                 async for chunk in stream:
                     if chunk.kind == "error":
                         errors.append(chunk.text)
+                        terminal = "failed"
+                        break
+                    if chunk.kind in ("done", "cancelled"):
+                        terminal = chunk.kind
+                        continue
+                    if terminal is not None:
                         continue
                     await handle(parser.feed(chunk.text))
-                await handle(parser.flush())
+
+                if terminal == "done":
+                    # Trailing tool lines are only committed on a successful
+                    # terminal state; a failed or cancelled turn keeps the
+                    # text already streamed but performs no new actions.
+                    await handle(parser.flush())
+                elif terminal == "cancelled":
+                    cancelled = True
+                    break
+                elif terminal == "failed":
+                    break
+                else:
+                    errors.append("agent backend ended without a terminal state")
+                    break
 
                 if not round_calls:
                     break
@@ -861,6 +918,7 @@ class MeetingAgent:
             tool_calls=tool_calls,
             tool_results=tool_results,
             error="; ".join(errors) or None,
+            cancelled=cancelled,
         )
 
     async def close(self) -> None:

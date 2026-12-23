@@ -7,12 +7,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from miniclaw2.events import TextDelta
 from miniclaw2.global_config import GlobalConfig, save_global_config
 from miniclaw2.meeting.adapters.memory import MemoryPort
 from miniclaw2.meeting.brain.agent import (
     AgyAcpBackend,
+    AgentChunk,
     AgentBackendError,
     ClaudeNativeBackend,
     CodexAppServerBackend,
@@ -200,6 +202,109 @@ class AgentTurnTests(unittest.TestCase):
         # There is no second brain: the agent is told to write the prompt itself.
         self.assertIn("prompt_draft", prompt)
 
+    def test_cancelled_terminal_skips_trailing_tool_and_followup(self) -> None:
+        class CancelledBackend:
+            calls = 0
+
+            async def stream_turn(self, *, system_prompt, prompt, effort):
+                type(self).calls += 1
+                yield AgentChunk("text", '好的\n@@tool {"name": "create_draft", "arguments": {"prompt_draft": "x"}}')
+                yield AgentChunk("cancelled")
+
+            async def close(self):
+                pass
+
+        self.agent.set_backend(CancelledBackend())
+        result = run(self.agent.respond("建草稿"))
+        self.assertTrue(result.cancelled)
+        self.assertEqual(CancelledBackend.calls, 1)
+        self.assertEqual(result.tool_calls, [])
+        self.assertEqual(run(self.coordinator.port.list_nodes("p1")), [])
+        self.assertIsNone(result.error)
+
+    def test_error_terminal_skips_trailing_tool_and_followup(self) -> None:
+        class FailingTerminalBackend:
+            calls = 0
+
+            async def stream_turn(self, *, system_prompt, prompt, effort):
+                type(self).calls += 1
+                yield AgentChunk("text", '好的\n@@tool {"name": "create_draft", "arguments": {"prompt_draft": "x"}}')
+                yield AgentChunk("error", "server failed")
+
+            async def close(self):
+                pass
+
+        self.agent.set_backend(FailingTerminalBackend())
+        result = run(self.agent.respond("建草稿"))
+        self.assertFalse(result.cancelled)
+        self.assertEqual(FailingTerminalBackend.calls, 1)
+        self.assertEqual(result.tool_calls, [])
+        self.assertEqual(run(self.coordinator.port.list_nodes("p1")), [])
+        self.assertEqual(result.error, "server failed")
+
+    def test_missing_terminal_skips_trailing_tool_and_followup(self) -> None:
+        class NoTerminalBackend:
+            calls = 0
+
+            async def stream_turn(self, *, system_prompt, prompt, effort):
+                type(self).calls += 1
+                yield AgentChunk("text", '好的\n@@tool {"name": "create_draft", "arguments": {"prompt_draft": "x"}}')
+                return
+
+            async def close(self):
+                pass
+
+        self.agent.set_backend(NoTerminalBackend())
+        result = run(self.agent.respond("建草稿"))
+        self.assertEqual(NoTerminalBackend.calls, 1)
+        self.assertEqual(result.tool_calls, [])
+        self.assertEqual(run(self.coordinator.port.list_nodes("p1")), [])
+        self.assertTrue(result.error)
+
+    def test_successful_terminal_flushes_trailing_tool_and_continues(self) -> None:
+        class DoneBackend:
+            calls = 0
+
+            async def stream_turn(self, *, system_prompt, prompt, effort):
+                type(self).calls += 1
+                if type(self).calls == 1:
+                    yield AgentChunk("text", '@@tool {"name": "create_draft", "arguments": {"prompt_draft": "x"}}')
+                yield AgentChunk("done")
+
+            async def close(self):
+                pass
+
+        self.agent.set_backend(DoneBackend())
+        result = run(self.agent.respond("建草稿"))
+        self.assertEqual(DoneBackend.calls, 2)
+        self.assertEqual(len(result.tool_calls), 1)
+        self.assertEqual(len(run(self.coordinator.port.list_nodes("p1"))), 1)
+
+    def test_one_utterance_stays_on_the_backend_it_started_with(self) -> None:
+        first = FakeAgentBackend(script=[
+            '@@tool {"name": "create_draft", "arguments": {"prompt_draft": "x"}}\n',
+            "完成",
+        ])
+        second = FakeAgentBackend(script=["不应被调用"])
+        agent = self.agent
+        agent.set_backend(first)
+
+        original_stream = first.stream_turn
+
+        async def switching_stream(*, system_prompt, prompt, effort):
+            async for chunk in original_stream(
+                system_prompt=system_prompt, prompt=prompt, effort=effort
+            ):
+                yield chunk
+            if len(first.calls) == 1:
+                agent.set_backend(second)
+
+        first.stream_turn = switching_stream  # type: ignore[method-assign]
+        result = run(agent.respond("建草稿"))
+        self.assertEqual(len(first.calls), 2)
+        self.assertEqual(second.calls, [])
+        self.assertEqual(len(result.tool_calls), 1)
+
     def test_history_is_bounded(self) -> None:
         agent = MeetingAgent(
             self.coordinator, self.backend, max_history_messages=2
@@ -259,7 +364,7 @@ class ClaudeNativeBackendTests(unittest.TestCase):
                     out.append((chunk.kind, chunk.text))
                 return out
 
-            self.assertEqual(run(collect()), [("text", "你好")])
+            self.assertEqual(run(collect()), [("text", "你好"), ("done", "")])
         kwargs = calls[0]
         self.assertTrue(kwargs["tools_disabled"])
         self.assertTrue(kwargs["replace_system_prompt"])
@@ -308,7 +413,7 @@ class CodexAppServerBackendTests(unittest.TestCase):
                 chunks.append((chunk.kind, chunk.text))
             return chunks
 
-        self.assertEqual(run(collect()), [("text", "你好")])
+        self.assertEqual(run(collect()), [("text", "你好"), ("done", "")])
 
     def test_codex_notification_text_and_server_reply(self) -> None:
         from miniclaw2.meeting.brain.agent import (
@@ -401,7 +506,108 @@ class AgyAcpBackendTests(unittest.TestCase):
                 chunks.append((chunk.kind, chunk.text))
             return chunks
 
-        self.assertEqual(run(collect()), [("text", "你好")])
+        self.assertEqual(run(collect()), [("text", "你好"), ("done", "")])
+
+
+class CodexPresetMappingTests(unittest.TestCase):
+    def test_codex_thread_start_forwards_preset_provider_and_service_tier(self) -> None:
+        import os
+        import stat
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        payload = json.loads(
+            (Path(__file__).resolve().parents[1] / "miniclaw2" / "default_config.json")
+            .read_text(encoding="utf-8")
+        )
+        payload["defaults"]["default_model_preset_id"] = "codex-demo"
+        payload["code_review"]["model_preset_id"] = "codex-demo"
+        payload["model_presets"] = [{
+            "id": "codex-demo", "label": "Codex demo", "provider": "codex",
+            "model": "demo", "model_provider": "demo-route", "service_tier": "fast",
+        }]
+        save_global_config(GlobalConfig.model_validate(payload), root)
+
+        captured: list[dict] = []
+        script = root / "fake-codex"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "def send(obj):\n"
+            "    sys.stdout.write(json.dumps(obj) + '\\n'); sys.stdout.flush()\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    method = msg.get('method')\n"
+            "    mid = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        send({'id': mid, 'result': {}})\n"
+            "    elif method == 'thread/start':\n"
+            "        send({'id': mid, 'result': {'thread': {'id': 't1'}}})\n"
+            "    elif method == 'turn/start':\n"
+            "        send({'id': mid, 'result': {'turn': {'id': 'u1'}}})\n"
+            "        send({'method': 'turn/completed', 'params': {\n"
+            "            'threadId': 't1', 'turn': {'id': 'u1', 'status': 'completed'}}})\n",
+            encoding="utf-8",
+        )
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+
+        with mock.patch.dict(os.environ, {"MINICLAW_CODEX_BIN": str(script)}):
+            backend = build_agent_backend(
+                AgentConfig(model_preset_id="codex-demo"), store_root=root
+            )
+
+        original_request = None
+        import miniclaw2.providers.codex as codex_module
+
+        class _RecordingClient(codex_module._CodexJsonRpcClient):
+            async def request(self, method, params=None, **kwargs):
+                if method == "thread/start":
+                    captured.append(dict(params or {}))
+                return await super().request(method, params, **kwargs)
+
+        with mock.patch(
+            "miniclaw2.meeting.brain.agent._CodexJsonRpcClient",
+            _RecordingClient,
+        ):
+            async def collect():
+                chunks = []
+                async for chunk in backend.stream_turn(
+                    system_prompt="SYS", prompt="hi", effort="high"
+                ):
+                    chunks.append((chunk.kind, chunk.text))
+                return chunks
+
+            self.assertEqual(run(collect()), [("done", "")])
+        self.assertEqual(captured[0]["model"], "demo")
+        self.assertEqual(captured[0]["modelProvider"], "demo-route")
+        self.assertEqual(captured[0]["serviceTier"], "fast")
+        self.assertEqual(captured[0]["sandbox"], "read-only")
+        self.assertEqual(captured[0]["approvalPolicy"], "never")
+        self.assertTrue(captured[0]["ephemeral"])
+
+    def test_compatibility_preset_cannot_be_selected_for_meeting(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        payload = json.loads(
+            (Path(__file__).resolve().parents[1] / "miniclaw2" / "default_config.json")
+            .read_text(encoding="utf-8")
+        )
+        payload["defaults"]["default_model_preset_id"] = "claude-test"
+        payload["code_review"]["model_preset_id"] = "claude-test"
+        payload["model_presets"] = [{
+            "id": "old-compat", "label": "Old", "provider": "claude",
+            "model": "claude-old", "status": "compatibility",
+        }, {
+            "id": "claude-test", "label": "Claude", "provider": "claude",
+            "model": "claude-opus-4-8[1m]",
+        }]
+        save_global_config(GlobalConfig.model_validate(payload), root)
+        with self.assertRaisesRegex(AgentBackendError, "compatibility"):
+            build_agent_backend(
+                AgentConfig(model_preset_id="old-compat"), store_root=root
+            )
 
 
 class BackendResolutionTests(unittest.TestCase):

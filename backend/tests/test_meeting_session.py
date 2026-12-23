@@ -660,6 +660,86 @@ class ControlAndConfigTests(unittest.TestCase):
 
         run(scenario())
 
+    def test_config_update_cancels_inflight_turn_before_swapping_backend(self) -> None:
+        class SlowBackend:
+            name = "old"
+
+            def __init__(self) -> None:
+                self.started = asyncio.Event()
+                self.exited = False
+
+            async def stream_turn(self, *, system_prompt, prompt, effort):
+                self.started.set()
+                try:
+                    await asyncio.sleep(30)
+                    yield AgentChunk(
+                        "text",
+                        '@@tool {"name": "create_draft", '
+                        '"arguments": {"prompt_draft": "late"}}\n',
+                    )
+                    yield AgentChunk("done")
+                except asyncio.CancelledError:
+                    self.exited = True
+                    raise
+
+            async def close(self) -> None:
+                pass
+
+        old = SlowBackend()
+        new = FakeAgentBackend(name="new")
+        conn, collector = make_connection()
+        conn._owns_backend = True  # noqa: SLF001
+        conn.agent.set_backend(old)  # type: ignore[arg-type]
+        conn._backend = old  # type: ignore[assignment]  # noqa: SLF001
+
+        async def scenario() -> None:
+            await create_session(conn)
+            await send_text(conn, "建草稿")
+            await asyncio.wait_for(old.started.wait(), 1)
+            with mock.patch(
+                "miniclaw2.meeting.session.build_agent_backend", return_value=new
+            ):
+                await conn.handle_text_frame(json.dumps({
+                    "type": "meeting.config_update",
+                    "data": {"model_preset_id": "codex-test"},
+                }))
+            self.assertTrue(old.exited)
+            self.assertIs(conn.agent.backend, new)
+            await conn.wait_idle()
+            self.assertEqual(new.calls, [])
+            self.assertEqual(collector.of_type("draft.created"), [])
+            self.assertEqual(
+                [r for r in conn.records.list() if r.role == "agent"], []
+            )
+
+        run(scenario())
+
+    def test_cancelled_backend_result_finalizes_partial_without_error(self) -> None:
+        class CancelledBackend:
+            async def stream_turn(self, *, system_prompt, prompt, effort):
+                yield AgentChunk("text", "说到一半")
+                yield AgentChunk("cancelled")
+
+            async def close(self) -> None:
+                pass
+
+        conn, collector = make_connection()
+        conn.agent.set_backend(CancelledBackend())  # type: ignore[arg-type]
+
+        async def scenario() -> None:
+            await create_session(conn)
+            await send_text(conn, "开始")
+            await conn.wait_idle()
+            records = [r for r in conn.records.list() if r.role == "agent"]
+            self.assertEqual(len(records), 1)
+            self.assertTrue(records[0].interrupted)
+            self.assertEqual(records[0].text, "说到一半")
+            self.assertEqual(collector.of_type("error"), [])
+            activity = collector.of_type("live.activity")[-1]["data"]
+            self.assertTrue(activity.get("interrupted"))
+
+        run(scenario())
+
     def test_config_update_keeps_old_backend_when_preset_is_invalid(self) -> None:
         old = FakeAgentBackend()
         conn, collector = make_connection(backend=old)
