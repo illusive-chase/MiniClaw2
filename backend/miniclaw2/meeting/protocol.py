@@ -83,17 +83,21 @@ class _Message(BaseModel):
 
 
 class SessionCreateMessage(_Message):
-    """Opens the session; ``stt`` is the client's initial speech-to-text pick.
+    """Opens the session; carries the client's initial choices.
 
-    Carrying the initial STT here (rather than in a follow-up
-    ``meeting.config_update``) lets the server prepare only the model the
-    user selected, never the default one first.
+    Carrying the initial STT, model preset, effort and language here (rather
+    than in a follow-up ``meeting.config_update``) lets the server build the
+    requested brain and prepare only the speech model the user selected,
+    never the defaults first.
     """
 
     type: Literal["session.create"] = "session.create"
     client: str = Field(default="", max_length=128)
     capabilities: list[str] = Field(default_factory=list)
     stt: str | None = Field(default=None, max_length=128)
+    model_preset_id: str | None = Field(default=None, max_length=128)
+    effort: Literal["fast", "standard", "deep"] | None = None
+    language: Language | None = None
 
 
 class InputTextAppendMessage(_Message):

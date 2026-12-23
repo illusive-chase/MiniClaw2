@@ -81,6 +81,7 @@ agent 每次调用协调器工具（以及面板上的「提升执行」点击�
 客户端 → 大脑：
 
 - `lane.focus {lane_id, selected_node_ids?, viewport?}`：旧客户端兼容入口；仅在已选择项目时有效，回 `lane.context` 与 `workspace.context`（前端不再预选车道）
+- `session.create {client, capabilities, stt?, model_preset_id?, effort?, language?}`：首个事件；携带初始语音模型、大脑模型 preset、思考强度与语言，服务端在建会话时一次应用，不再先起默认后端再切换
 - `meeting.config_update {effort?, model_preset_id?, language?, stt?, tts?}`：热更新配置，回 `meeting.config`；切换 `model_preset_id` 会重建会议大脑后端（旧后端关闭）并广播 `live.state {provider}`
 - `meeting.control {action}`：`pause_agent` / `resume_agent` / `interrupt` / `end_meeting`（结束会议会回 `meeting.minutes` 并关闭连接）
 
@@ -99,11 +100,18 @@ agent 每次调用协调器工具（以及面板上的「提升执行」点击�
 
 主应用 `GET /meeting/models`（以及兼容入口 `GET /sessions/{sid}/meeting/models`）
 返回 `{default_model_preset_id, providers:[{provider,label,models:[...]}]}`，
-`POST /meeting/token` 也会带上同一份 `models`。前端会议面板提供两级下拉：
-先选 provider，再选该 provider 下的模型；选择结果仍以 `model_preset_id`
-经 `meeting.config_update` 下发给会议进程，由 `build_agent_backend` 解析为
-Claude Code / TClaude / Codex CLI 或 `agy acp` 后端；`live.state.provider`
-回报实际使用的 provider 名。`effort` 档位对所有后端通用（`agy` 的档位由
+`POST /meeting/token` 也会带上同一份 `models`。前端会议面板用**一级下拉**
+（`meetingModelOptions` 把目录拍平，每项显示 `Provider 标签 · 模型标签`）：
+模型、思考强度与语言在点击「开始会议」前的卡片里就能选好，随
+`session.create {stt?, model_preset_id?, effort?, language?}` 一起下发，会议
+进程启动时直接构建所选大脑后端并只准备所选语音模型；进入 live 后仍可通过
+同一级下拉经 `meeting.config_update` 热切换。`build_agent_backend` 解析为
+与节点执行同一套协议的会议大脑后端：`claude` / `tclaude` 走 PTY 原生
+Claude Code 会话（`ClaudeNativeSession`，交互式 TUI，不是 `claude -p`），
+`codex` 走 `codex app-server`（不是 `codex exec`），`agy` 走 `agy acp`；
+`live.state.provider` 回报实际使用的 provider 名。Claude/TClaude 原生会话
+依赖的 hook 路由由会议进程自己提供（hook 回调端口即会议进程的绑定端口），
+hooks 在会议进程启动时幂等安装。`effort` 档位对所有后端通用（`agy` 的档位由
 preset 的模型名承载，不额外传参）。
 
 ## 4. 语音配置（`SpeechConfig`）
@@ -125,7 +133,7 @@ preset 的模型名承载，不额外传参）。
 
 ## 4.1 前端会议面板
 
-侧栏第三种 mode（`panelState.mode === "meeting"`，项目页与首页顶栏的麦克风按钮都可打开）：请求全局 `POST /meeting/token` 后连接 `/v1/session`，支持文字输入、按住说话
+侧栏第三种 mode（`panelState.mode === "meeting"`，项目页与首页顶栏的麦克风按钮都可打开）：请求全局 `POST /meeting/token` 后连接 `/v1/session`，支持文字输入（输入法组合态下的回车不会误发送）、按住说话
 （采集麦克风 PCM16 24 kHz 以 `audio_in` 帧上送）、实时字幕、草稿卡片与
 `draft.promote` 点击、只读显示当前项目/车道（不再提供车道下拉框）、模型/思考强度/语言/语音模型切换、本机朗读 `say`（以及服务端 TTS 时的 `voice_out` 播放）、当前项目的门控提醒和结束会议纪要。首页入口让用户不选项目也能测试纯聊天。
 

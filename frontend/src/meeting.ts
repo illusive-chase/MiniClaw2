@@ -336,6 +336,36 @@ export function meetingProviderForPreset(
   return "";
 }
 
+export type MeetingModelMenuOption = {
+  preset_id: string;
+  label: string;
+  model: string;
+  description: string;
+  provider: string;
+  provider_label: string;
+};
+
+/* One flat menu of every active model preset, in catalog order, each
+   carrying its provider label so a single select can show both. */
+export function meetingModelOptions(
+  catalog: MeetingModelCatalog,
+): MeetingModelMenuOption[] {
+  const options: MeetingModelMenuOption[] = [];
+  for (const provider of catalog.providers) {
+    for (const model of provider.models) {
+      options.push({
+        preset_id: model.preset_id,
+        label: model.label || model.model || model.preset_id,
+        model: model.model,
+        description: model.description ?? "",
+        provider: provider.provider,
+        provider_label: provider.label,
+      });
+    }
+  }
+  return options;
+}
+
 export function meetingPresetForProvider(
   catalog: MeetingModelCatalog,
   providerId: string,

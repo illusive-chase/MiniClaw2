@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -80,6 +81,22 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     logging.getLogger("miniclaw2.meeting").setLevel(logging.INFO)
+
+    # The meeting process owns the Claude/TClaude PTY sessions its brain
+    # spawns, so the installed hooks must call back here (its own bind port),
+    # never the main app's hook port inherited through the environment.
+    from ..providers.claude_native import hook_runtime
+    from ..providers.claude_native.hook_installer import install_hooks
+    from ..providers.claude_native.paths import default_data_dir
+
+    hook_runtime.ensure_token()
+    hook_runtime.set_port(config.bind_port)
+    os.environ["MINICLAW2_HOOK_PORT"] = str(config.bind_port)
+    for provider in ("claude", "tclaude"):
+        try:
+            install_hooks(default_data_dir(provider) / "settings.json")
+        except Exception:  # noqa: BLE001 - best effort; hooks may already exist
+            pass
 
     app = create_meeting_app(
         secret,

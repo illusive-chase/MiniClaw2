@@ -574,6 +574,68 @@ class ControlAndConfigTests(unittest.TestCase):
 
         run(scenario())
 
+    def test_session_create_applies_initial_model_effort_and_language(self) -> None:
+        old = FakeAgentBackend(name="old")
+        new = FakeAgentBackend(name="claude")
+        conn, collector = make_connection(backend=old)
+        conn._owns_backend = True  # noqa: SLF001
+
+        async def scenario() -> None:
+            with mock.patch(
+                "miniclaw2.meeting.session.build_agent_backend", return_value=new
+            ) as build:
+                await conn.handle_text_frame(json.dumps({
+                    "type": "session.create",
+                    "data": {
+                        "client": "test-client",
+                        "model_preset_id": "claude-test",
+                        "effort": "deep",
+                        "language": "en",
+                    },
+                }))
+            build.assert_called_once()
+            self.assertEqual(build.call_args.args[0].model_preset_id, "claude-test")
+            self.assertTrue(old.closed)
+            self.assertIs(conn.agent.backend, new)
+            self.assertEqual(conn.config.agent.model_preset_id, "claude-test")
+            self.assertEqual(conn.config.agent.effort, "deep")
+            self.assertEqual(conn.config.language, "en")
+            self.assertEqual(conn.agent.effort, "deep")
+            self.assertEqual(conn.agent.language, "en")
+            created = collector.of_type("session.created")[0]
+            self.assertEqual(created["data"]["provider"], "claude")
+            self.assertEqual(created["data"]["language"], "en")
+            state = collector.of_type("live.state")[0]
+            self.assertEqual(state["data"]["provider"], "claude")
+            config = collector.of_type("meeting.config")[-1]["data"]["config"]
+            self.assertEqual(config["agent"]["model_preset_id"], "claude-test")
+            self.assertEqual(config["agent"]["effort"], "deep")
+            self.assertEqual(config["language"], "en")
+
+        run(scenario())
+
+    def test_session_create_keeps_default_backend_when_initial_preset_is_invalid(self) -> None:
+        old = FakeAgentBackend()
+        conn, collector = make_connection(backend=old)
+        conn._owns_backend = True  # noqa: SLF001
+
+        async def scenario() -> None:
+            with mock.patch(
+                "miniclaw2.meeting.session.build_agent_backend",
+                side_effect=RuntimeError("bad preset"),
+            ):
+                await conn.handle_text_frame(json.dumps({
+                    "type": "session.create",
+                    "data": {"client": "test-client", "model_preset_id": "missing"},
+                }))
+            self.assertFalse(old.closed)
+            self.assertIs(conn.agent.backend, old)
+            self.assertEqual(conn.config.agent.model_preset_id, "")
+            self.assertEqual(collector.of_type("error")[-1]["data"]["code"], "config")
+            self.assertTrue(conn.started)
+
+        run(scenario())
+
     def test_config_update_switches_model_preset_and_closes_old_backend(self) -> None:
         old = FakeAgentBackend()
         new = FakeAgentBackend()

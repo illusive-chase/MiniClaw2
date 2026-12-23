@@ -22,8 +22,7 @@ import { listMeetingGates } from "../../api";
 import {
   formatSpeechProgress,
   meetingCatalogFromPresets,
-  meetingPresetForProvider,
-  meetingProviderForPreset,
+  meetingModelOptions,
   type MeetingGateInfo,
 } from "../../meeting";
 import type { ModelPreset } from "../../types";
@@ -78,7 +77,7 @@ export function MeetingPanel({
   const [showReadOnly, setShowReadOnly] = useState(false);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const sttTouchedRef = useRef(false);
-  const syncedRef = useRef(false);
+  const composingRef = useRef(false);
 
   useEffect(() => {
     if (!sttTouchedRef.current) setStt(defaultStt);
@@ -121,26 +120,14 @@ export function MeetingPanel({
     state.transcripts[state.transcripts.length - 1]?.text,
   ]);
 
-  /* Send the panel's initial choices once the session is live, so the
-     meeting brain follows the project's model preset rather than only the
-     global default. */
-  useEffect(() => {
-    if (state.phase === "idle" || state.phase === "ended" || state.phase === "error") {
-      syncedRef.current = false;
-      return;
-    }
-    if (state.phase !== "live" || syncedRef.current) return;
-    syncedRef.current = true;
-    const patch: { model_preset_id?: string; language?: string; effort?: string } = {};
-    if (modelPreset) patch.model_preset_id = modelPreset;
-    if (language !== "zh") patch.language = language;
-    if (effort !== "standard") patch.effort = effort;
-    if (Object.keys(patch).length > 0) updateConfig(patch);
-  }, [state.phase, modelPreset, language, effort, updateConfig]);
-
   const begin = () => {
     setPaused(false);
-    void start(stt);
+    void start({
+      stt,
+      modelPresetId: effectiveModelPreset,
+      effort,
+      language,
+    });
   };
 
   const submitText = () => {
@@ -155,30 +142,18 @@ export function MeetingPanel({
     modelCatalog.providers.length > 0
       ? modelCatalog
       : meetingCatalogFromPresets(modelPresets, defaultModelPresetId ?? "");
-  const effectivePreset =
+  const modelOptions = meetingModelOptions(catalog);
+  const wantedPreset =
     modelPreset || defaultModelPresetId || catalog.default_model_preset_id;
-  const activeProvider =
-    meetingProviderForPreset(catalog, effectivePreset) ||
-    catalog.providers[0]?.provider ||
-    "";
-  const providerModels =
-    catalog.providers.find((item) => item.provider === activeProvider)?.models ??
-    [];
-  const activeModelPreset = providerModels.some(
-    (model) => model.preset_id === effectivePreset,
+  const effectiveModelPreset = modelOptions.some(
+    (option) => option.preset_id === wantedPreset,
   )
-    ? effectivePreset
-    : providerModels[0]?.preset_id ?? "";
-  const chooseProvider = (providerId: string) => {
-    const nextPreset = meetingPresetForProvider(catalog, providerId);
-    if (!nextPreset) return;
-    setModelPreset(nextPreset);
-    updateConfig({ model_preset_id: nextPreset });
-  };
+    ? wantedPreset
+    : modelOptions[0]?.preset_id ?? "";
   const chooseModel = (presetId: string) => {
     if (!presetId) return;
     setModelPreset(presetId);
-    updateConfig({ model_preset_id: presetId });
+    if (phase === "live") updateConfig({ model_preset_id: presetId });
   };
 
   return (
@@ -239,6 +214,52 @@ export function MeetingPanel({
                   它可以读画布、写草稿、在你确认后提升执行。语音模型在本机运行。
                 </p>
                 <div className="mt-2.5 flex flex-col gap-2">
+                  {modelOptions.length > 0 && (
+                    <label className="flex items-center gap-2 text-[11px] text-ink-muted">
+                      <span className="w-14 shrink-0">大脑模型</span>
+                      <select
+                        className={inputClass + " min-w-0 flex-1"}
+                        value={effectiveModelPreset}
+                        onChange={(event) => chooseModel(event.target.value)}
+                        title="会议大脑模型"
+                        aria-label="会议大脑模型"
+                      >
+                        {modelOptions.map((option) => (
+                          <option key={option.preset_id} value={option.preset_id}>
+                            {option.provider_label} · {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <label className="flex min-w-0 flex-1 items-center gap-2 text-[11px] text-ink-muted">
+                      <span className="w-14 shrink-0">思考强度</span>
+                      <select
+                        className={inputClass + " min-w-0 flex-1"}
+                        value={effort}
+                        onChange={(event) => setEffort(event.target.value)}
+                        title="思考强度"
+                      >
+                        <option value="fast">快速</option>
+                        <option value="standard">标准</option>
+                        <option value="deep">深入</option>
+                      </select>
+                    </label>
+                    <label className="flex min-w-0 flex-1 items-center gap-2 text-[11px] text-ink-muted">
+                      <span className="shrink-0">语言</span>
+                      <select
+                        className={inputClass + " min-w-0 flex-1"}
+                        value={language}
+                        onChange={(event) => setLanguage(event.target.value)}
+                        title="会议语言"
+                      >
+                        <option value="zh">中文</option>
+                        <option value="en">English</option>
+                        <option value="ja">日本語</option>
+                      </select>
+                    </label>
+                  </div>
                   <label className="flex items-center gap-2 text-[11px] text-ink-muted">
                     <span className="w-14 shrink-0">语音模型</span>
                     <select
@@ -355,35 +376,20 @@ export function MeetingPanel({
               </select>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              {catalog.providers.length > 0 && (
-                <>
-                  <select
-                    className={inputClass + " max-w-[130px]"}
-                    value={activeProvider}
-                    onChange={(event) => chooseProvider(event.target.value)}
-                    title="会议大脑 Provider"
-                    aria-label="会议大脑 Provider"
-                  >
-                    {catalog.providers.map((provider) => (
-                      <option key={provider.provider} value={provider.provider}>
-                        {provider.label}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    className={inputClass + " max-w-[170px]"}
-                    value={activeModelPreset}
-                    onChange={(event) => chooseModel(event.target.value)}
-                    title="会议大脑模型"
-                    aria-label="会议大脑模型"
-                  >
-                    {providerModels.map((model) => (
-                      <option key={model.preset_id} value={model.preset_id}>
-                        {model.label || model.model}
-                      </option>
-                    ))}
-                  </select>
-                </>
+              {modelOptions.length > 0 && (
+                <select
+                  className={inputClass + " max-w-[200px]"}
+                  value={effectiveModelPreset}
+                  onChange={(event) => chooseModel(event.target.value)}
+                  title="会议大脑模型"
+                  aria-label="会议大脑模型"
+                >
+                  {modelOptions.map((option) => (
+                    <option key={option.preset_id} value={option.preset_id}>
+                      {option.provider_label} · {option.label}
+                    </option>
+                  ))}
+                </select>
               )}
               <select
                 className={inputClass + " max-w-[180px]"}
@@ -535,7 +541,22 @@ export function MeetingPanel({
             <input
               value={text}
               onChange={(event) => setText(event.target.value)}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                composingRef.current = false;
+              }}
               onKeyDown={(event) => {
+                /* Enter while an IME composition is active (e.g. Chinese
+                   pinyin confirming raw English) must not send. */
+                if (
+                  event.nativeEvent.isComposing ||
+                  composingRef.current ||
+                  event.keyCode === 229
+                ) {
+                  return;
+                }
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
                   submitText();

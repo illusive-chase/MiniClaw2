@@ -73,6 +73,9 @@ class ClaudeNativeSession:
         plugin_dir: Path | None = None,
         data_dir: Path | None = None,
         provider: str = "claude",
+        binary: str | None = None,
+        tools_disabled: bool = False,
+        replace_system_prompt: bool = False,
     ) -> None:
         self._cwd = cwd
         self._node_id = node_id
@@ -85,6 +88,9 @@ class ClaudeNativeSession:
         self._tool_allowlist = tool_allowlist
         self._plugin_dir = plugin_dir
         self._provider = provider
+        self._binary = binary
+        self._tools_disabled = tools_disabled
+        self._replace_system_prompt = replace_system_prompt
         self._data_dir = data_dir or default_data_dir(provider)
 
         self._session_id: str = session_id or str(uuid4())
@@ -120,7 +126,7 @@ class ClaudeNativeSession:
 
     async def start(self) -> None:
         """Spawn ``claude`` and wait for its SessionStart hook (or 45s timeout)."""
-        binary = resolve_claude_binary(self._provider)
+        binary = self._binary or resolve_claude_binary(self._provider)
         argv = build_argv(
             binary=binary,
             session_id=self._session_id,
@@ -130,6 +136,8 @@ class ClaudeNativeSession:
             system_prompt_append=self._system_prompt_append,
             tool_allowlist=self._tool_allowlist,
             plugin_dir=str(self._plugin_dir) if self._plugin_dir else None,
+            tools_disabled=self._tools_disabled,
+            replace_system_prompt=self._replace_system_prompt,
         )
         env = build_env(
             hook_url=hook_runtime.ask_url(),

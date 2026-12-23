@@ -19,7 +19,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from uuid import uuid4
 
+from ...codex_env import load_codex_env
+from ...events import TextDelta
+from ...global_config import miniclaw_home
+from ...providers.claude_native import ClaudeNativeError, ClaudeNativeSession
+from ...providers.claude_native.ask_payload import deny_ask_directive
+from ...providers.codex import _CodexJsonRpcClient
 from ..config import AgentConfig, EffortLevel
 from .coordinator import MeetingCoordinator
 from .prompts import meeting_prompt
@@ -93,354 +100,249 @@ class FakeAgentBackend:
         self.closed = True
 
 
-# ----------------------------------------------------------- claude CLI ---
+# -------------------------------------------------------- claude native ---
 
 
-def claude_stream_argv(
-    *,
-    binary: str,
-    model: str,
-    effort: str,
-    system_prompt: str,
-) -> list[str]:
-    argv = [
-        binary,
-        "-p",
-        "--verbose",
-        "--include-partial-messages",
-        "--output-format",
-        "stream-json",
-        "--input-format",
-        "stream-json",
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--disable-slash-commands",
-        "--no-session-persistence",
-    ]
-    if model:
-        argv += ["--model", model]
-    if effort:
-        argv += ["--effort", effort]
-    if system_prompt:
-        argv += ["--system-prompt", system_prompt]
-    return argv
-
-
-def claude_user_message_line(prompt: str) -> str:
-    payload = {
-        "type": "user",
-        "message": {
-            "role": "user",
-            "content": [{"type": "text", "text": prompt}],
-        },
-    }
-    return json.dumps(payload, ensure_ascii=False) + "\n"
-
-
-class ClaudeStreamDecoder:
-    """Turn ``claude -p --output-format stream-json`` lines into chunks."""
-
-    def __init__(self) -> None:
-        self._streamed_text = False
-
-    def feed_line(self, line: str) -> list[AgentChunk]:
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            return []
-        if not isinstance(event, dict):
-            return []
-        etype = event.get("type")
-        if etype == "stream_event":
-            inner = event.get("event") or {}
-            if inner.get("type") == "content_block_delta":
-                delta = inner.get("delta") or {}
-                if delta.get("type") == "text_delta":
-                    text = str(delta.get("text") or "")
-                    if text:
-                        self._streamed_text = True
-                        return [AgentChunk("text", text)]
-            return []
-        if etype == "result":
-            final = str(event.get("result") or "")
-            if event.get("is_error"):
-                return [AgentChunk("error", final or "claude CLI reported an error")]
-            if not self._streamed_text and final:
-                self._streamed_text = True
-                return [AgentChunk("text", final)]
-        return []
+async def _deny_ask(_payload: dict[str, Any]) -> dict[str, Any]:
+    """The meeting brain has no interactive question UI; refuse cleanly."""
+    return deny_ask_directive(
+        "会议模式不能弹窗提问；请直接用文字询问用户，或调用会议工具。"
+    )
 
 
 @dataclass
-class ClaudeCliBackend:
+class ClaudeNativeBackend:
+    """Meeting brain over the same PTY native Claude Code session the
+    node runner uses (interactive TUI, not ``claude -p``).
+
+    Each turn is one native session: the TUI is driven over a PTY with
+    tools disabled and the meeting prompt as the system prompt, and the
+    assistant text streams from the CLI's JSONL transcript. The node
+    runner's hook routes must be served by the process that owns this
+    backend (the standalone meeting process installs them).
+    """
+
     model: str = ""
-    binary: str = "claude"
+    binary: str | None = None
     name: str = "claude"
-    _proc: Any = field(default=None, repr=False)
+    provider: str = "claude"
+    _session: Any = field(default=None, repr=False)
     _closed: bool = False
+    _node_id: str = field(default_factory=lambda: "meeting-" + uuid4().hex)
 
     async def stream_turn(
         self, *, system_prompt: str, prompt: str, effort: str
     ) -> AsyncIterator[AgentChunk]:
-        argv = claude_stream_argv(
-            binary=self.binary,
-            model=self.model,
-            effort=effort,
-            system_prompt=system_prompt,
-        )
-        async for chunk in self._stream(
-            argv, claude_user_message_line(prompt), ClaudeStreamDecoder()
-        ):
-            yield chunk
-
-    async def _stream(
-        self, argv: list[str], stdin_text: str, decoder: Any
-    ) -> AsyncIterator[AgentChunk]:
+        if self._closed:
+            yield AgentChunk("error", "meeting brain backend is closed")
+            return
         cwd = tempfile.mkdtemp(prefix="miniclaw2-meeting-")
-        stderr_task: asyncio.Task[bytes] | None = None
+        session = ClaudeNativeSession(
+            provider=self.provider,
+            cwd=cwd,
+            node_id=self._node_id,
+            project_id="meeting",
+            ask_dispatcher=_deny_ask,
+            model=self.model or None,
+            effort=effort or None,
+            system_prompt_append=system_prompt,
+            binary=self.binary,
+            tools_disabled=True,
+            replace_system_prompt=True,
+        )
+        self._session = session
         try:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *argv,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=cwd,
-                )
-            except FileNotFoundError as exc:
-                raise AgentBackendError(
-                    f"meeting agent CLI not found: {argv[0]}"
-                ) from exc
-            self._proc = proc
-            assert proc.stdin is not None and proc.stdout is not None
-            if proc.stderr is not None:
-                stderr_task = asyncio.create_task(proc.stderr.read())
-            proc.stdin.write(stdin_text.encode("utf-8"))
-            await proc.stdin.drain()
-            proc.stdin.close()
-            async for raw in proc.stdout:
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                for chunk in decoder.feed_line(line):
-                    yield chunk
-            returncode = await proc.wait()
-            stderr = b""
-            if stderr_task is not None:
-                stderr = await stderr_task
-            if returncode != 0:
-                detail = stderr.decode("utf-8", errors="replace").strip()[-500:]
+            await session.start()
+            result = await session.send(prompt)
+            if not result.submitted:
                 yield AgentChunk(
                     "error",
-                    detail or f"meeting agent CLI exited with code {returncode}",
+                    "claude submit failed: "
+                    + (result.failure_reason or "unknown reason"),
                 )
+                return
+            async for event in session.stream_events():
+                if event.kind == "event" and isinstance(event.event, TextDelta):
+                    if event.event.text:
+                        yield AgentChunk("text", event.event.text)
+                elif event.kind == "error":
+                    yield AgentChunk(
+                        "error", event.error or f"{self.name} provider error"
+                    )
+                    return
+                elif event.kind == "done":
+                    return
+        except ClaudeNativeError as exc:
+            yield AgentChunk("error", str(exc))
         except asyncio.CancelledError:
-            proc = self._proc
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await proc.wait()
-                except Exception:  # noqa: BLE001
-                    pass
+            try:
+                await session.interrupt()
+            except Exception:  # noqa: BLE001
+                pass
             raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("meeting native claude turn failed")
+            yield AgentChunk("error", str(exc))
         finally:
-            if stderr_task is not None and not stderr_task.done():
-                stderr_task.cancel()
-                await asyncio.gather(stderr_task, return_exceptions=True)
-            self._proc = None
+            self._session = None
+            try:
+                await session.close()
+            except Exception:  # noqa: BLE001
+                logger.debug("closing meeting claude session failed", exc_info=True)
             shutil.rmtree(cwd, ignore_errors=True)
 
     async def close(self) -> None:
         self._closed = True
-        proc = self._proc
-        if proc is not None and proc.returncode is None:
+        session = self._session
+        self._session = None
+        if session is not None:
             try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
-                await proc.wait()
+                await session.close()
             except Exception:  # noqa: BLE001
                 pass
 
 
-# ------------------------------------------------------------ codex CLI ---
+# ------------------------------------------------------ codex app-server ---
 
 
-def codex_exec_argv(*, binary: str, model: str, effort: str) -> list[str]:
-    argv = [
-        binary,
-        "exec",
-        "--json",
-        "--ephemeral",
-        "--skip-git-repo-check",
-        "--sandbox",
-        "read-only",
-        "--color",
-        "never",
-    ]
-    if model:
-        argv += ["--model", model]
-    if effort:
-        argv += ["-c", f'model_reasoning_effort="{effort}"']
-    argv += ["-"]  # read the prompt from stdin
-    return argv
+def _codex_notification_text(message: dict[str, Any]) -> str:
+    if message.get("method") != "item/agentMessage/delta":
+        return ""
+    params = message.get("params")
+    if not isinstance(params, dict):
+        return ""
+    delta = params.get("delta")
+    return delta if isinstance(delta, str) else ""
 
 
-class CodexStreamDecoder:
-    """Turn ``codex exec --json`` JSONL events into chunks."""
-
-    def __init__(self) -> None:
-        self._seen_text = ""
-
-    def feed_line(self, line: str) -> list[AgentChunk]:
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            return []
-        if not isinstance(event, dict):
-            return []
-        etype = str(event.get("type") or "")
-        if etype == "error":
-            return [AgentChunk("error", str(event.get("message") or "codex CLI error"))]
-        if etype == "turn.failed":
-            err = event.get("error")
-            if isinstance(err, dict):
-                message = str(err.get("message") or "codex turn failed")
-            else:
-                message = str(err or "codex turn failed")
-            return [AgentChunk("error", message)]
-        item = event.get("item")
-        if isinstance(item, dict):
-            itype = str(item.get("type") or "")
-            if etype in {"item.completed", "item.updated"} and itype in {
-                "agent_message",
-                "assistant_message",
-            }:
-                text = item.get("text")
-                if text is None:
-                    content = item.get("content")
-                    if isinstance(content, list):
-                        text = "".join(
-                            str(part.get("text") or "")
-                            for part in content
-                            if isinstance(part, dict)
-                        )
-                    else:
-                        text = content
-                text = str(text or "")
-                if text and text != self._seen_text:
-                    if text.startswith(self._seen_text):
-                        delta = text[len(self._seen_text):]
-                        self._seen_text = text
-                    else:
-                        delta = text
-                        self._seen_text = text
-                    if delta:
-                        return [AgentChunk("text", delta)]
-        if etype.endswith(".delta"):
-            delta = event.get("delta")
-            if isinstance(delta, str) and delta:
-                return [AgentChunk("text", delta)]
-        return []
+def _codex_server_reply(method: str) -> dict[str, Any]:
+    """Answer a server request without granting anything (read-only turn)."""
+    if method in {"item/commandExecution/requestApproval", "execCommandApproval"}:
+        return {"decision": "decline"}
+    if method in {"item/fileChange/requestApproval", "applyPatchApproval"}:
+        return {"decision": "decline"}
+    if method == "item/permissions/requestApproval":
+        return {"permissions": {}, "scope": "turn", "strictAutoReview": True}
+    if method == "item/tool/requestUserInput":
+        return {"answers": {}}
+    return {"decision": "decline"}
 
 
 @dataclass
-class CodexCliBackend:
+class CodexAppServerBackend:
+    """Meeting brain over ``codex app-server`` (the node runner's protocol).
+
+    Each turn starts one read-only ephemeral thread with the meeting prompt
+    as ``developerInstructions`` and streams ``item/agentMessage/delta``
+    notifications. ``codex exec`` is deliberately not used: the node runner
+    only speaks to the app server.
+    """
+
     model: str = ""
     binary: str = "codex"
     name: str = "codex"
-    _proc: Any = field(default=None, repr=False)
+    store_root: Path | None = None
     _closed: bool = False
 
     async def stream_turn(
         self, *, system_prompt: str, prompt: str, effort: str
     ) -> AsyncIterator[AgentChunk]:
-        argv = codex_exec_argv(binary=self.binary, model=self.model, effort=effort)
-        full_prompt = (
-            f"{system_prompt}\n\n---\n\n{prompt}" if system_prompt else prompt
-        )
-        async for chunk in self._stream(argv, full_prompt, CodexStreamDecoder()):
-            yield chunk
-
-    async def _stream(
-        self, argv: list[str], stdin_text: str, decoder: Any
-    ) -> AsyncIterator[AgentChunk]:
+        if self._closed:
+            yield AgentChunk("error", "meeting brain backend is closed")
+            return
         cwd = tempfile.mkdtemp(prefix="miniclaw2-meeting-")
-        stderr_task: asyncio.Task[bytes] | None = None
+        env_script = load_codex_env(
+            miniclaw_home(self.store_root)
+        ).resolved_script()
         try:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *argv,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=cwd,
-                )
-            except FileNotFoundError as exc:
-                raise AgentBackendError(
-                    f"meeting agent CLI not found: {argv[0]}"
-                ) from exc
-            self._proc = proc
-            assert proc.stdin is not None and proc.stdout is not None
-            if proc.stderr is not None:
-                stderr_task = asyncio.create_task(proc.stderr.read())
-            proc.stdin.write(stdin_text.encode("utf-8"))
-            await proc.stdin.drain()
-            proc.stdin.close()
-            async for raw in proc.stdout:
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                for chunk in decoder.feed_line(line):
-                    yield chunk
-            returncode = await proc.wait()
-            stderr = b""
-            if stderr_task is not None:
-                stderr = await stderr_task
-            if returncode != 0:
-                detail = stderr.decode("utf-8", errors="replace").strip()[-500:]
-                yield AgentChunk(
-                    "error",
-                    detail or f"meeting agent CLI exited with code {returncode}",
-                )
+            async with _CodexJsonRpcClient(
+                cwd=cwd,
+                env_script=env_script,
+                binary=self.binary,
+            ) as client:
+                await client.initialize()
+                thread_params: dict[str, Any] = {
+                    "cwd": cwd,
+                    "sandbox": "read-only",
+                    "approvalPolicy": "never",
+                    "ephemeral": True,
+                }
+                if self.model:
+                    thread_params["model"] = self.model
+                if system_prompt:
+                    thread_params["developerInstructions"] = system_prompt
+                started = await client.request("thread/start", thread_params)
+                thread_id = (started.get("thread") or {}).get("id")
+                if not thread_id:
+                    yield AgentChunk(
+                        "error", f"codex thread/start returned no thread id: {started}"
+                    )
+                    return
+                turn_params: dict[str, Any] = {
+                    "threadId": thread_id,
+                    "input": [
+                        {"type": "text", "text": prompt, "text_elements": []}
+                    ],
+                }
+                if effort:
+                    turn_params["effort"] = effort
+                turn = await client.request("turn/start", turn_params)
+                turn_id = (turn.get("turn") or {}).get("id")
+                if not turn_id:
+                    yield AgentChunk(
+                        "error", f"codex turn/start returned no turn id: {turn}"
+                    )
+                    return
+                while True:
+                    message = await client.receive()
+                    method = message.get("method")
+                    params = message.get("params") or {}
+                    if "id" in message and method:
+                        await client.respond(
+                            message["id"],
+                            _codex_server_reply(str(method)),
+                        )
+                        continue
+                    text = _codex_notification_text(message)
+                    if text:
+                        yield AgentChunk("text", text)
+                        continue
+                    if method == "turn/completed":
+                        status = (params.get("turn") or {}).get("status")
+                        if status == "failed":
+                            raw = (params.get("turn") or {}).get("error") or {}
+                            detail = (
+                                raw.get("message")
+                                if isinstance(raw, dict)
+                                else str(raw)
+                            )
+                            yield AgentChunk(
+                                "error", str(detail or "codex turn failed")
+                            )
+                        return
+                    if method == "error":
+                        raw = params.get("error") or {}
+                        detail = (
+                            raw.get("message")
+                            if isinstance(raw, dict)
+                            else str(raw)
+                        )
+                        if params.get("willRetry") is True:
+                            continue
+                        yield AgentChunk(
+                            "error", str(detail or "codex CLI error")
+                        )
+                        return
         except asyncio.CancelledError:
-            proc = self._proc
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await proc.wait()
-                except Exception:  # noqa: BLE001
-                    pass
             raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("meeting codex app-server turn failed")
+            yield AgentChunk("error", str(exc))
         finally:
-            if stderr_task is not None and not stderr_task.done():
-                stderr_task.cancel()
-                await asyncio.gather(stderr_task, return_exceptions=True)
-            self._proc = None
             shutil.rmtree(cwd, ignore_errors=True)
 
     async def close(self) -> None:
         self._closed = True
-        proc = self._proc
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
-                await proc.wait()
-            except Exception:  # noqa: BLE001
-                pass
-
-
 
 
 # ------------------------------------------------------------- agy CLI ---
@@ -756,11 +658,20 @@ def build_agent_backend(
         ) from exc
     provider = preset.provider
     if provider in ("claude", "tclaude"):
-        binary = os.environ.get(f"MINICLAW_{provider.upper()}_BIN") or provider
-        return ClaudeCliBackend(model=preset.model, binary=binary, name=provider)
+        binary = os.environ.get(f"MINICLAW_{provider.upper()}_BIN") or None
+        return ClaudeNativeBackend(
+            model=preset.model,
+            binary=binary,
+            name=provider,
+            provider=provider,
+        )
     if provider == "codex":
         binary = os.environ.get("MINICLAW_CODEX_BIN") or "codex"
-        return CodexCliBackend(model=preset.model, binary=binary)
+        return CodexAppServerBackend(
+            model=preset.model,
+            binary=binary,
+            store_root=store_root,
+        )
     if provider == "agy":
         binary = os.environ.get("MINICLAW_AGY_BIN") or "agy"
         return AgyAcpBackend(model=preset.model, binary=binary)

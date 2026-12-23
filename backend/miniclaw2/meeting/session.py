@@ -300,18 +300,39 @@ class MeetingConnection:
 
     # ------------------------------------------------------------ lifecycle ---
 
-    async def start(self, *, stt: str | None = None) -> None:
-        """Begin the session; ``stt`` is the client's initial STT choice.
+    async def start(
+        self,
+        *,
+        stt: str | None = None,
+        model_preset_id: str | None = None,
+        effort: str | None = None,
+        language: str | None = None,
+    ) -> None:
+        """Begin the session; the arguments are the client's initial choices.
 
-        Applying the initial choice before preparing speech keeps the default
-        on-device model from downloading when the client picked another one.
+        Applying the initial choices before preparing speech keeps the default
+        on-device model from downloading when the client picked another one,
+        and builds the requested brain backend once instead of switching after
+        the first ``live.state``.
         """
         if self.started:
             return
         initial: MeetingConfig | None = None
+        update = self.config.model_dump()
+        changed = False
         if stt and stt != self.config.speech.stt:
-            update = self.config.model_dump()
             update["speech"]["stt"] = stt
+            changed = True
+        if model_preset_id and model_preset_id != self.config.agent.model_preset_id:
+            update["agent"]["model_preset_id"] = model_preset_id
+            changed = True
+        if effort and effort != self.config.agent.effort:
+            update["agent"]["effort"] = effort
+            changed = True
+        if language and language != self.config.language:
+            update["language"] = language
+            changed = True
+        if changed:
             try:
                 requested = MeetingConfig.model_validate(update)
             except Exception as exc:  # noqa: BLE001 - pydantic validation
@@ -420,7 +441,12 @@ class MeetingConnection:
                 )
                 return
             self.capabilities = set(message.capabilities)
-            await self.start(stt=message.stt)
+            await self.start(
+                stt=message.stt,
+                model_preset_id=message.model_preset_id,
+                effort=message.effort,
+                language=message.language,
+            )
             return
         if isinstance(message, SessionCreateMessage):
             await self.start()

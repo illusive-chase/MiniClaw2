@@ -8,23 +8,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from miniclaw2.events import TextDelta
 from miniclaw2.global_config import GlobalConfig, save_global_config
 from miniclaw2.meeting.adapters.memory import MemoryPort
 from miniclaw2.meeting.brain.agent import (
     AgyAcpBackend,
     AgentBackendError,
-    ClaudeCliBackend,
-    ClaudeStreamDecoder,
-    CodexCliBackend,
-    CodexStreamDecoder,
+    ClaudeNativeBackend,
+    CodexAppServerBackend,
     FakeAgentBackend,
     MeetingAgent,
     agy_acp_argv,
     agy_update_text,
     build_agent_backend,
-    claude_stream_argv,
-    claude_user_message_line,
-    codex_exec_argv,
     effort_for_level,
 )
 from miniclaw2.meeting.brain.coordinator import MeetingContext, MeetingCoordinator
@@ -213,122 +209,130 @@ class AgentTurnTests(unittest.TestCase):
         self.assertLessEqual(len(agent.history), 2)
 
 
-class ClaudeCliTests(unittest.TestCase):
-    def test_argv_pins_tool_less_streaming_and_effort(self) -> None:
-        argv = claude_stream_argv(
-            binary="claude",
-            model="claude-opus-4-8[1m]",
-            effort="low",
-            system_prompt="SYS",
+class ClaudeNativeBackendTests(unittest.TestCase):
+    def test_uses_native_pty_session_with_tools_disabled(self) -> None:
+        """The meeting brain drives the same PTY session as the node runner,
+        never ``claude -p``."""
+        from unittest import mock
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        calls: list[dict] = []
+
+        class _FakeSession:
+            def __init__(self, **kwargs):
+                calls.append(kwargs)
+                self._events = []
+
+            async def start(self):
+                pass
+
+            async def send(self, prompt):
+                from miniclaw2.providers.claude_native.input import SubmitResult
+                self._events = [
+                    type("E", (), {"kind": "event", "event": TextDelta(text="你好")})(),
+                    type("E", (), {"kind": "done", "event": None, "error": None})(),
+                ]
+                return SubmitResult(submitted=True)
+
+            async def stream_events(self):
+                for event in self._events:
+                    yield event
+
+            async def interrupt(self):
+                pass
+
+            async def close(self):
+                pass
+
+        with mock.patch(
+            "miniclaw2.meeting.brain.agent.ClaudeNativeSession",
+            _FakeSession,
+        ):
+            backend = ClaudeNativeBackend(model="claude-opus-4-8[1m]", name="claude")
+
+            async def collect():
+                out = []
+                async for chunk in backend.stream_turn(
+                    system_prompt="SYS", prompt="hi", effort="medium"
+                ):
+                    out.append((chunk.kind, chunk.text))
+                return out
+
+            self.assertEqual(run(collect()), [("text", "你好")])
+        kwargs = calls[0]
+        self.assertTrue(kwargs["tools_disabled"])
+        self.assertTrue(kwargs["replace_system_prompt"])
+        self.assertEqual(kwargs["system_prompt_append"], "SYS")
+        self.assertEqual(kwargs["model"], "claude-opus-4-8[1m]")
+        self.assertEqual(kwargs["effort"], "medium")
+
+
+class CodexAppServerBackendTests(unittest.TestCase):
+    def test_streams_agent_message_delta_from_app_server(self) -> None:
+        import os
+        import stat
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = Path(tmp.name) / "fake-codex"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "def send(obj):\n"
+            "    sys.stdout.write(json.dumps(obj) + '\\n'); sys.stdout.flush()\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    method = msg.get('method')\n"
+            "    mid = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        send({'id': mid, 'result': {}})\n"
+            "    elif method == 'thread/start':\n"
+            "        send({'id': mid, 'result': {'thread': {'id': 't1'}}})\n"
+            "    elif method == 'turn/start':\n"
+            "        send({'id': mid, 'result': {'turn': {'id': 'u1'}}})\n"
+            "        send({'method': 'item/agentMessage/delta', 'params': {\n"
+            "            'threadId': 't1', 'turnId': 'u1', 'itemId': 'i1', 'delta': '你好'}})\n"
+            "        send({'method': 'turn/completed', 'params': {\n"
+            "            'threadId': 't1', 'turn': {'id': 'u1', 'status': 'completed'}}})\n",
+            encoding="utf-8",
         )
-        self.assertEqual(argv[0], "claude")
-        self.assertIn("-p", argv)
-        self.assertIn("--output-format", argv)
-        self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
-        self.assertIn("--input-format", argv)
-        self.assertEqual(argv[argv.index("--input-format") + 1], "stream-json")
-        tools_index = argv.index("--tools")
-        self.assertEqual(argv[tools_index + 1], "")
-        self.assertIn("--strict-mcp-config", argv)
-        self.assertIn("--no-session-persistence", argv)
-        self.assertIn("--disable-slash-commands", argv)
-        self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-4-8[1m]")
-        self.assertEqual(argv[argv.index("--effort") + 1], "low")
-        self.assertEqual(argv[argv.index("--system-prompt") + 1], "SYS")
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        backend = CodexAppServerBackend(model="gpt-5.6-sol", binary=str(script))
 
-    def test_argv_omits_empty_model_and_effort(self) -> None:
-        argv = claude_stream_argv(
-            binary="claude", model="", effort="", system_prompt=""
+        async def collect():
+            chunks = []
+            async for chunk in backend.stream_turn(
+                system_prompt="SYS", prompt="hi", effort="high"
+            ):
+                chunks.append((chunk.kind, chunk.text))
+            return chunks
+
+        self.assertEqual(run(collect()), [("text", "你好")])
+
+    def test_codex_notification_text_and_server_reply(self) -> None:
+        from miniclaw2.meeting.brain.agent import (
+            _codex_notification_text,
+            _codex_server_reply,
         )
-        self.assertNotIn("--model", argv)
-        self.assertNotIn("--effort", argv)
-        self.assertNotIn("--system-prompt", argv)
 
-    def test_user_message_line_is_stream_json(self) -> None:
-        payload = json.loads(claude_user_message_line("你好"))
-        self.assertEqual(payload["type"], "user")
-        self.assertEqual(payload["message"]["role"], "user")
-        self.assertEqual(payload["message"]["content"][0]["text"], "你好")
-
-    def test_decoder_streams_text_deltas_and_skips_duplicate_result(self) -> None:
-        decoder = ClaudeStreamDecoder()
-        delta = {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": "你好"},
-            },
-        }
-        chunks = decoder.feed_line(json.dumps(delta))
-        self.assertEqual([(c.kind, c.text) for c in chunks], [("text", "你好")])
-        result = decoder.feed_line(json.dumps({
-            "type": "result", "is_error": False, "result": "你好",
-        }))
-        self.assertEqual(result, [])
-
-    def test_decoder_emits_final_result_when_not_streamed(self) -> None:
-        decoder = ClaudeStreamDecoder()
-        chunks = decoder.feed_line(json.dumps({
-            "type": "result", "is_error": False, "result": "完整回答",
-        }))
-        self.assertEqual([(c.kind, c.text) for c in chunks], [("text", "完整回答")])
-
-    def test_decoder_reports_errors_and_ignores_garbage(self) -> None:
-        decoder = ClaudeStreamDecoder()
-        self.assertEqual(decoder.feed_line("not json"), [])
-        self.assertEqual(decoder.feed_line("[]"), [])
-        chunks = decoder.feed_line(json.dumps({
-            "type": "result", "is_error": True, "result": "auth failed",
-        }))
-        self.assertEqual([(c.kind, c.text) for c in chunks], [("error", "auth failed")])
-
-
-class CodexCliTests(unittest.TestCase):
-    def test_argv_locks_down_sandbox_and_sets_effort(self) -> None:
-        argv = codex_exec_argv(binary="codex", model="gpt-5.6-sol", effort="high")
-        self.assertEqual(argv[:2], ["codex", "exec"])
-        self.assertIn("--json", argv)
-        self.assertIn("--ephemeral", argv)
-        self.assertIn("--skip-git-repo-check", argv)
-        self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
-        self.assertEqual(argv[argv.index("--model") + 1], "gpt-5.6-sol")
-        index = argv.index("-c")
-        self.assertEqual(argv[index + 1], 'model_reasoning_effort="high"')
-        self.assertEqual(argv[-1], "-")
-
-    def test_agent_message_items_without_duplicates(self) -> None:
-        decoder = CodexStreamDecoder()
-        first = decoder.feed_line(json.dumps({
-            "type": "item.completed",
-            "item": {"type": "agent_message", "text": "好的"},
-        }))
-        self.assertEqual([(c.kind, c.text) for c in first], [("text", "好的")])
-        # Same text again is a duplicate event, not new speech.
-        self.assertEqual(decoder.feed_line(json.dumps({
-            "type": "item.completed",
-            "item": {"type": "agent_message", "text": "好的"},
-        })), [])
-        grown = decoder.feed_line(json.dumps({
-            "type": "item.updated",
-            "item": {"type": "agent_message", "text": "好的，继续"},
-        }))
-        self.assertEqual([(c.kind, c.text) for c in grown], [("text", "，继续")])
-
-    def test_error_and_turn_failed_events(self) -> None:
-        decoder = CodexStreamDecoder()
         self.assertEqual(
-            [(c.kind, c.text) for c in decoder.feed_line(json.dumps({
-                "type": "error", "message": "boom",
-            }))],
-            [("error", "boom")],
+            _codex_notification_text({
+                "method": "item/agentMessage/delta",
+                "params": {"delta": "hi"},
+            }),
+            "hi",
         )
         self.assertEqual(
-            [(c.kind, c.text) for c in decoder.feed_line(json.dumps({
-                "type": "turn.failed", "error": {"message": "no auth"},
-            }))],
-            [("error", "no auth")],
+            _codex_notification_text({"method": "turn/started", "params": {}}), ""
         )
-        self.assertEqual(decoder.feed_line("garbage"), [])
+        self.assertEqual(
+            _codex_server_reply("item/commandExecution/requestApproval"),
+            {"decision": "decline"},
+        )
+        self.assertEqual(
+            _codex_server_reply("item/permissions/requestApproval")["permissions"], {}
+        )
 
 
 class AgyAcpTests(unittest.TestCase):
@@ -435,16 +439,16 @@ class BackendResolutionTests(unittest.TestCase):
 
     def test_default_preset_resolves_claude_cli_backend(self) -> None:
         backend = build_agent_backend(AgentConfig(), store_root=self.root)
-        self.assertIsInstance(backend, ClaudeCliBackend)
+        self.assertIsInstance(backend, ClaudeNativeBackend)
         self.assertEqual(backend.model, "claude-opus-4-8[1m]")
-        self.assertEqual(backend.binary, "claude")
+        self.assertIsNone(backend.binary)
         self.assertEqual(backend.name, "claude")
 
     def test_codex_preset_resolves_codex_cli_backend(self) -> None:
         backend = build_agent_backend(
             AgentConfig(model_preset_id="codex-test"), store_root=self.root
         )
-        self.assertIsInstance(backend, CodexCliBackend)
+        self.assertIsInstance(backend, CodexAppServerBackend)
         self.assertEqual(backend.model, "gpt-5.6-sol")
         self.assertEqual(backend.binary, "codex")
         self.assertEqual(backend.name, "codex")

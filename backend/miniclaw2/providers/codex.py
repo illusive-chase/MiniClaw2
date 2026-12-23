@@ -722,11 +722,13 @@ class _CodexJsonRpcClient:
         cwd: str | None = None,
         env_overrides: dict[str, str] | None = None,
         env_script: Path | None = None,
+        binary: str = "codex",
     ) -> None:
         self._proc: asyncio.subprocess.Process | None = None
         self._cwd = str(Path(cwd).resolve(strict=False)) if cwd else None
         self._env_overrides = dict(env_overrides or {})
         self._env_script = env_script
+        self._binary = binary or "codex"
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._queue: asyncio.Queue[dict[str, Any] | BaseException] = asyncio.Queue()
@@ -739,7 +741,7 @@ class _CodexJsonRpcClient:
     async def __aenter__(self) -> "_CodexJsonRpcClient":
         env = os.environ.copy()
         env.update(self._env_overrides)
-        argv = ["codex", "app-server", "--listen", "stdio://"]
+        argv = [self._binary, "app-server", "--listen", "stdio://"]
         if self._env_script is not None:
             if not self._env_script.is_file():
                 raise RuntimeError(f"Codex 环境 wrapper 脚本不存在：{self._env_script}")

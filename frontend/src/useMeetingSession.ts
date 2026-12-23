@@ -250,7 +250,13 @@ export function useMeetingSession() {
     };
   }, [closeSocket, refreshOptions, revokeAudioUrls, stopCapture, stopPlayback]);
 
-  const start = useCallback(async (stt?: string) => {
+  const start = useCallback(async (options?: {
+    stt?: string;
+    modelPresetId?: string;
+    effort?: string;
+    language?: string;
+  }) => {
+    const stt = options?.stt;
     stopCapture(false);
     stopPlayback();
     closeSocket();
@@ -269,12 +275,16 @@ export function useMeetingSession() {
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
       ws.onopen = () => {
-        /* A non-default STT rides on session.create so the server prepares
-           only the selected speech model, never the default one first. */
+        /* Initial choices ride on session.create so the server builds the
+           requested brain once and prepares only the selected speech model,
+           never the defaults first. */
         ws.send(encodeClientFrame("session.create", {
           client: "miniclaw2-web",
           capabilities: ["voice.out", "text"],
           ...(stt && stt !== token.speech?.stt ? { stt } : {}),
+          ...(options?.modelPresetId ? { model_preset_id: options.modelPresetId } : {}),
+          ...(options?.effort ? { effort: options.effort } : {}),
+          ...(options?.language ? { language: options.language } : {}),
         }));
       };
       ws.onmessage = (message) => {

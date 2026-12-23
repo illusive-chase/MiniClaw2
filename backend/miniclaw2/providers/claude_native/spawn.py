@@ -48,6 +48,8 @@ def build_argv(
     effort: str | None = None,
     tool_allowlist: list[str] | None = None,
     plugin_dir: str | None = None,
+    tools_disabled: bool = False,
+    replace_system_prompt: bool = False,
 ) -> list[str]:
     args: list[str] = [binary]
     if resume:
@@ -70,12 +72,22 @@ def build_argv(
         ),
     ]
     args += ["--disallowed-tools", ",".join(DISALLOWED_TOOLS)]
+    if tools_disabled:
+        # No built-in tools, no MCP servers, no slash commands: the caller
+        # only wants the model's text (the meeting brain's ``@@tool`` lines).
+        args += [
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+        ]
     if tool_allowlist:
         args += ["--allowed-tools", ",".join(tool_allowlist)]
     if plugin_dir:
         args += ["--plugin-dir", plugin_dir]
     if system_prompt_append:
-        args += ["--append-system-prompt", system_prompt_append]
+        flag = "--system-prompt" if replace_system_prompt else "--append-system-prompt"
+        args += [flag, system_prompt_append]
     return args
 
 

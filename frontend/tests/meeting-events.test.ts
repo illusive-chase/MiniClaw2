@@ -17,6 +17,7 @@ import {
   floatTo16BitPCM,
   formatSpeechProgress,
   meetingCatalogFromPresets,
+  meetingModelOptions,
   meetingPresetForProvider,
   meetingProviderForPreset,
   parseMeetingEnvelope,
@@ -181,6 +182,25 @@ console.log("会议事件与 PCM 编解码回归通过");
   assert.equal(meetingPresetForProvider(catalog, "codex"), "x1");
   assert.equal(meetingPresetForProvider(catalog, "claude"), "c1");
   assert.equal(meetingPresetForProvider(catalog, "unknown"), "");
+}
+
+/* Flat model menu: one level, every active preset with its provider label. */
+{
+  const catalog = meetingCatalogFromPresets(
+    [
+      { id: "c1", label: "Claude Opus", provider: "claude", model: "opus" },
+      { id: "x1", label: "Codex GPT", provider: "codex", model: "gpt" },
+      { id: "a1", label: "AGY", provider: "agy", model: "gemini" },
+      { id: "old", label: "Old", provider: "codex", model: "gpt-old", status: "compatibility" },
+    ],
+    "x1",
+  );
+  const options = meetingModelOptions(catalog);
+  assert.deepEqual(options.map((item) => item.preset_id), ["c1", "x1", "a1"]);
+  assert.deepEqual(options.map((item) => item.provider_label), ["Claude Code", "Codex", "Antigravity"]);
+  assert.equal(options[0].label, "Claude Opus");
+  assert.equal(options[0].model, "opus");
+  assert.deepEqual(meetingModelOptions({ default_model_preset_id: "", providers: [] }), []);
 }
 
 /* Voice messages: local playback bubble, then transcript or failure on it. */

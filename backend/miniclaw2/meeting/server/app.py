@@ -16,6 +16,7 @@ from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconne
 from starlette.websockets import WebSocketState
 from pydantic import BaseModel, ConfigDict
 
+from ...providers.claude_native.hook_routes import install_hook_routes
 from ..audio import STT, TTS
 from ..brain.agent import AgentBackend
 from ..config import MeetingConfig
@@ -65,6 +66,11 @@ def create_meeting_app(
     workspace_url: str | None = None,
 ) -> FastAPI:
     app = FastAPI(title="MiniClaw2 Meeting")
+    # The meeting brain's Claude/TClaude backend is the same PTY native
+    # session the node runner uses, and its hooks call back into whichever
+    # process owns the session. That is this process, so it serves the hook
+    # routes itself (hook entries are ensured by the ``__main__`` entrypoint).
+    install_hook_routes(app)
     registry = SessionRegistry(secret)
     instance = instance_fingerprint(
         secret, store_root=store_root, workspace_url=workspace_url
