@@ -930,7 +930,15 @@ export function ProjectsHome({
 
       {view === "timeline" ? (
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
-          {noticeRail}
+          {/* The rail needs its own stacking layer: timeline's sticky axis
+              (z-20), row heads and undated drawer (z-30) all paint in this
+              container, and they come later in the DOM, so a bare z-10 rail
+              lost to them and the project column covered the banners. The
+              wrapper sits below the detail panel (z-40, same-later-wins) and
+              the row menu (z-[60]). */}
+          {noticeRail ? (
+            <div className="pointer-events-none absolute inset-0 z-40">{noticeRail}</div>
+          ) : null}
           {shownError && (
             <div className="absolute left-1/2 top-3 z-50 w-[min(560px,calc(100%-32px))] -translate-x-1/2">
               <div className="flex items-start justify-between gap-3 rounded-md border border-state-error/30 bg-state-error-soft px-3 py-2 text-xs text-state-error shadow-card">
