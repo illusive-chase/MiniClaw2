@@ -118,6 +118,24 @@ def validate(root: Path, *, external: bool = False) -> None:
                 from ..timeline import load_entry_file
 
                 load_entry_file(path)
+            elif (
+                not external
+                and len(parts) == 3
+                and parts[0] == "timeline"
+                and parts[1] == "plans"
+            ):
+                from ..timeline import load_plan_file
+
+                load_plan_file(path)
+            elif (
+                not external
+                and len(parts) == 3
+                and parts[0] == "timeline"
+                and parts[1] == "meta"
+            ):
+                from ..timeline import load_meta_file
+
+                load_meta_file(path)
             elif not external and len(parts) == 3 and parts[0] == "hosts" and path.name == "profile.json":
                 from ..host_profile import validate_profile_file
 

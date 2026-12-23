@@ -1,79 +1,89 @@
 /* Multi-project timeline: wire types, API calls, and pure date helpers.
  *
  * Dates are local calendar days ("YYYY-MM-DD") with no time zone, matching
- * the backend's `ScheduleEntry.date`. Every helper here works on those
- * strings or on local `Date`s; nothing converts through UTC, so a deadline
- * never slides a day for a viewer east or west of Greenwich.
+ * the backend's `Plan.date_start` / `date_end`. Every helper here works on
+ * those strings or on local `Date`s; nothing converts through UTC, so a day
+ * never slides for a viewer east or west of Greenwich.
  */
 import { ApiError, readErrorDetail } from "./api";
-import type { NodeDetail, ProjectIcon } from "./types";
+import type { ProjectIcon } from "./types";
 
-export type EntryType = "note" | "summary" | "todo" | "milestone";
-export type TodoState = "open" | "done" | "cancelled";
-export type DispatchState =
-  | "missing" | "error" | "waiting" | "running" | "queued" | "pending" | "cancelled" | "done";
+/* ---- wire types ---- */
 
-export type ScheduleEntry = {
+export type TimelineNodeState =
+  | "done" | "running" | "queued" | "waiting" | "awaiting_human_input";
+
+export type TimelineNode = {
   id: string;
-  type: EntryType;
+  state: TimelineNodeState | string;
+  category: string | null;
+  kind: string;
+  planspace_id: string | null;
+  lane_color: string | null;
+  day: string;
+  /** What the timeline shows: the user's override, or the agent's preview. */
+  preview: string;
+  default_preview: string;
+  user_preview: string;
+  motivation: string;
+  summary: string;
+  next_implications: string;
+  /** Visible upstream nodes after hidden nodes are contracted away. */
+  deps: string[];
+  resumes: string[];
+  created_at: number | null;
+  started_at: number | null;
+  finished_at: number | null;
+};
+
+export type LaneInfo = {
+  planspace_id: string;
   title: string;
-  body: string;
-  project_id: string | null;
-  planspace_id: string | null;
-  date: string | null;
-  date_end: string | null;
-  todo_state: TodoState | null;
-  dispatched_node_ids: string[];
-  linked_node_ids: string[];
-  drafted_by_assistant: boolean;
-  created_at: number;
-  updated_at: number;
-  origin_machine_id: string;
-  /** Derived by the server on read; absent on write responses. */
-  dispatch_state?: DispatchState | null;
-  dispatch_node_states?: Record<string, string>;
+  color: string | null;
 };
 
-export type DaySample = {
-  node_id: string;
-  label: string;
-  state: string;
-  planspace_id: string | null;
-};
-
-/** Finished steps of one day. Failures and artifacts are deliberately absent:
- * the timeline reports what got done, and the day panel lists every step. */
-export type DayCell = {
-  done: number;
-  samples: DaySample[];
-};
-
-export type WaitingStep = {
-  node_id: string;
-  label: string;
-  planspace_id: string | null;
-  state: string;
-};
-
-export type RowActivity = {
-  days: Record<string, DayCell>;
-  waiting: WaitingStep[];
-  running: number;
-  last_activity_at: number | null;
-};
-
-export type LaneRow = RowActivity & { planspace_id: string; title: string };
-
-/** A direction the user took off the timeline; still restorable in one click. */
-export type HiddenLane = { planspace_id: string; title: string };
-
-export type ProjectRow = RowActivity & {
+export type ProjectRow = {
   project_id: string;
   name: string;
   icon: ProjectIcon;
   bound_here: boolean;
-  lanes: LaneRow[];
-  hidden_lanes: HiddenLane[];
+  lanes: LaneInfo[];
+  hidden_lanes: LaneInfo[];
+  nodes: TimelineNode[];
+};
+
+export type Plan = {
+  id: string;
+  /** `null` puts the plan in the virtual row, where it never binds nodes. */
+  project_id: string | null;
+  title: string;
+  body: string;
+  date_start: string;
+  date_end: string;
+  depends_on: string[];
+  node_ids: string[];
+  created_at: number;
+  updated_at: number;
+  origin_machine_id: string;
+};
+
+export type PlanFields = {
+  project_id?: string | null;
+  title?: string;
+  body?: string;
+  date_start?: string;
+  date_end?: string;
+  depends_on?: string[];
+  node_ids?: string[];
+};
+
+export type UserPreviewEntry = { text: string; updated_at: number };
+export type OrderEntry = { ids: string[]; updated_at: number };
+
+export type TimelineMeta = {
+  user_previews: Record<string, UserPreviewEntry>;
+  node_order: Record<string, OrderEntry>;
+  plan_order: OrderEntry;
 };
 
 export type TimelineWatch = {
@@ -86,22 +96,12 @@ export type TimelineWatch = {
 
 export type TimelineSnapshot = {
   watch: TimelineWatch;
-  range: { start: string; end: string };
+  range: { start: string | null; end: string | null };
+  today: string;
   rows: ProjectRow[];
-  entries: ScheduleEntry[];
+  plans: Plan[];
+  meta: Record<string, TimelineMeta>;
   generated_at: number;
-};
-
-export type EntryFields = {
-  type: EntryType;
-  title: string;
-  body?: string;
-  project_id?: string | null;
-  planspace_id?: string | null;
-  date?: string | null;
-  date_end?: string | null;
-  todo_state?: TodoState | null;
-  linked_node_ids?: string[];
 };
 
 async function json<T>(operation: string, res: Response): Promise<T> {
@@ -109,10 +109,8 @@ async function json<T>(operation: string, res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function getTimeline(start: string, end: string): Promise<TimelineSnapshot> {
+export async function getTimeline(): Promise<TimelineSnapshot> {
   const params = new URLSearchParams({
-    start,
-    end,
     tz_offset: String(new Date().getTimezoneOffset()),
   });
   return json("getTimeline", await fetch(`/timeline?${params}`));
@@ -136,47 +134,67 @@ export async function putTimelineWatch(
   }));
 }
 
-export async function createScheduleEntry(fields: EntryFields): Promise<ScheduleEntry> {
-  return json("createScheduleEntry", await fetch("/schedule", {
+export async function updateTimelineMeta(
+  key: string,
+  fields: {
+    user_previews?: Record<string, string>;
+    node_order?: Record<string, string[]>;
+    plan_order?: string[];
+  },
+): Promise<TimelineMeta> {
+  return json("updateTimelineMeta", await fetch(`/timeline/meta/${encodeURIComponent(key)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(fields),
+  }));
+}
+
+export async function createPlan(fields: PlanFields & { title: string; date_start: string }): Promise<Plan> {
+  return json("createPlan", await fetch("/plans", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(fields),
   }));
 }
 
-export async function updateScheduleEntry(
-  entry: Pick<ScheduleEntry, "id" | "updated_at">,
-  fields: Partial<EntryFields>,
-): Promise<ScheduleEntry> {
-  return json("updateScheduleEntry", await fetch(`/schedule/${encodeURIComponent(entry.id)}`, {
+export async function updatePlan(
+  plan: Pick<Plan, "id" | "updated_at">,
+  fields: PlanFields,
+): Promise<Plan> {
+  return json("updatePlan", await fetch(`/plans/${encodeURIComponent(plan.id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...fields, base_updated_at: entry.updated_at }),
+    body: JSON.stringify({ ...fields, base_updated_at: plan.updated_at }),
   }));
 }
 
-export async function deleteScheduleEntry(id: string): Promise<void> {
-  const res = await fetch(`/schedule/${encodeURIComponent(id)}`, { method: "DELETE" });
+export async function deletePlan(id: string): Promise<void> {
+  const res = await fetch(`/plans/${encodeURIComponent(id)}`, { method: "DELETE" });
   if (!res.ok && res.status !== 404) {
-    throw new ApiError("deleteScheduleEntry", res.status, await readErrorDetail(res));
+    throw new ApiError("deletePlan", res.status, await readErrorDetail(res));
   }
 }
 
-export async function dispatchScheduleEntry(
-  entry: Pick<ScheduleEntry, "id" | "updated_at">,
-  target: { planspace_id: string } | { new_direction_title: string },
-): Promise<{ entry: ScheduleEntry; node: NodeDetail }> {
-  const body = "planspace_id" in target
-    ? { planspace_id: target.planspace_id }
-    : { planspace_id: null, new_direction_title: target.new_direction_title };
-  return json("dispatchScheduleEntry", await fetch(
-    `/schedule/${encodeURIComponent(entry.id)}/dispatch`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...body, base_updated_at: entry.updated_at }),
-    },
-  ));
+export async function bindPlanNodes(
+  plan: Pick<Plan, "id" | "updated_at">,
+  nodeIds: string[],
+): Promise<Plan> {
+  return json("bindPlanNodes", await fetch(`/plans/${encodeURIComponent(plan.id)}/nodes`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ node_ids: nodeIds, base_updated_at: plan.updated_at }),
+  }));
+}
+
+export async function unbindPlanNodes(
+  plan: Pick<Plan, "id" | "updated_at">,
+  nodeIds: string[],
+): Promise<Plan> {
+  return json("unbindPlanNodes", await fetch(`/plans/${encodeURIComponent(plan.id)}/nodes`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ node_ids: nodeIds, base_updated_at: plan.updated_at }),
+  }));
 }
 
 /* ---- dates ---- */
@@ -208,13 +226,6 @@ export function todayKey(): string {
   return toDayKey(new Date());
 }
 
-export function nextMonday(from: string): string {
-  const date = fromDayKey(from);
-  const step = ((8 - date.getDay()) % 7) || 7;
-  date.setDate(date.getDate() + step);
-  return toDayKey(date);
-}
-
 const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
 
 export function formatDay(key: string, withWeekday = false): string {
@@ -228,56 +239,51 @@ export function shortDay(key: string): string {
   return `${date.getMonth() + 1}/${date.getDate()}`;
 }
 
-export function weekdayOf(key: string): number {
-  return fromDayKey(key).getDay();
+export function dayInRange(day: string, start: string, end: string): boolean {
+  return start <= day && day <= end;
 }
 
-/* ---- deadlines ---- */
+/* ---- labels ---- */
 
-export type Urgency = "overdue" | "soon" | "normal" | "done";
-
-export const SOON_DAYS = 2;
-
-/** How a todo's deadline reads today. Undated todos are `normal`. */
-export function todoUrgency(entry: ScheduleEntry, today: string): Urgency {
-  if (entry.type !== "todo") return "normal";
-  if (isTodoDone(entry) || entry.todo_state === "cancelled") return "done";
-  if (!entry.date) return "normal";
-  const left = dayDiff(today, entry.date);
-  if (left < 0) return "overdue";
-  if (left <= SOON_DAYS) return "soon";
-  return "normal";
-}
-
-/** Done by hand, or every dispatched step finished. */
-export function isTodoDone(entry: ScheduleEntry): boolean {
-  return entry.todo_state === "done" || entry.dispatch_state === "done";
-}
-
-export const DISPATCH_LABEL: Record<DispatchState, string> = {
-  missing: "步骤缺失",
-  error: "出错",
-  waiting: "等你处理",
-  running: "运行中",
+export const NODE_STATE_LABEL: Record<string, string> = {
   queued: "排队中",
-  pending: "待执行",
-  cancelled: "已取消",
+  running: "运行中",
+  waiting: "等你处理",
+  awaiting_human_input: "等你处理",
   done: "已完成",
 };
 
-export const ENTRY_LABEL: Record<EntryType, string> = {
-  note: "批注",
-  summary: "总结",
-  todo: "待办",
-  milestone: "里程碑",
+export const NODE_KIND_LABEL: Record<string, string> = {
+  agent: "执行步骤",
+  op: "Git 操作",
+  verifier: "校验步骤",
 };
+
+export const CATEGORY_LABEL: Record<string, string> = {
+  planning: "规划",
+  regular: "常规",
+  review: "评审",
+};
+
+/** Whether a node's state carries a breathing ring (live work). */
+export function isLiveState(state: string): boolean {
+  return state === "running" || state === "queued" || state === "waiting" || state === "awaiting_human_input";
+}
+
+export function isWaitingState(state: string): boolean {
+  return state === "waiting" || state === "awaiting_human_input";
+}
+
+export function nodeStateLabel(state: string): string {
+  return NODE_STATE_LABEL[state] ?? state;
+}
 
 /* ---- per-device view state ---- */
 
 export type HomeView = "grid" | "timeline";
 
-/** The named stops of the zoom slider. `days` is the whole visible window;
- * the split is always past-heavy (see `windowShape`). */
+/** The named stops of the overview zoom slider. `days` is the whole visible
+ * window; the split is always past-heavy (see `windowShape`). */
 export type TimelineScale = "week" | "biweek" | "month" | "quarter";
 
 export const SCALE_WINDOW: Record<TimelineScale, number> = {
@@ -303,7 +309,6 @@ export const SNAP_WINDOW = 2;
 
 const VIEW_KEY = "miniclaw2.home-view.v1";
 const WINDOW_KEY = "miniclaw2.timeline-window.v1";
-const EXPANDED_KEY = "miniclaw2.timeline-expanded.v1";
 
 /** Visible days split past/future. Two thirds of the window is history: the
  * question the timeline answers is mostly "what happened". */
@@ -371,17 +376,53 @@ export function writeWindow(days: number): void {
   writeLocal(WINDOW_KEY, String(days));
 }
 
-export function readExpanded(): string[] {
-  try {
-    const value = JSON.parse(readLocal(EXPANDED_KEY) ?? "[]");
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-  } catch {
-    return [];
+/** Follow the panel's detail layers back to the day they came from so a
+ * highlight stays put while the user reads a step inside the panel. */
+export type PanelSubject =
+  | { kind: "project"; projectId: string }
+  | { kind: "plan"; planId: string; from?: PanelSubject }
+  | { kind: "node"; projectId: string; nodeId: string; from?: PanelSubject }
+  | null;
+
+export function nodeFrom(subject: PanelSubject): { projectId: string; nodeId: string } | null {
+  let current: PanelSubject = subject;
+  while (current) {
+    if (current.kind === "node") return current;
+    return null;
   }
+  return null;
 }
 
-export function writeExpanded(ids: string[]): void {
-  writeLocal(EXPANDED_KEY, JSON.stringify(ids));
+/* ---- lane colors ---- */
+
+const LANE_PALETTE = [
+  { name: "indigo", accent: "rgb(95 111 149)" },
+  { name: "teal", accent: "rgb(67 132 122)" },
+  { name: "rose", accent: "rgb(166 92 110)" },
+  { name: "olive", accent: "rgb(116 128 76)" },
+  { name: "steel", accent: "rgb(82 125 154)" },
+  { name: "mauve", accent: "rgb(135 99 143)" },
+];
+
+/** Project-level nodes with no lane use a deep charcoal. */
+export const DEFAULT_NODE_COLOR = "rgb(60 58 54)";
+
+/** The dot / card bar color for a node: its lane's named color, otherwise a
+ * stable palette pick from the lane id; no lane is charcoal. */
+export function laneColorValue(
+  color: string | null | undefined,
+  laneId: string | null | undefined,
+): string {
+  if (color) {
+    const hit = LANE_PALETTE.find((entry) => entry.name === color);
+    if (hit) return hit.accent;
+  }
+  if (!laneId) return DEFAULT_NODE_COLOR;
+  let hash = 0;
+  for (let index = 0; index < laneId.length; index += 1) {
+    hash = (hash * 31 + laneId.charCodeAt(index)) >>> 0;
+  }
+  return LANE_PALETTE[hash % LANE_PALETTE.length].accent;
 }
 
 /** Slider position (0…1) ↔ window days, geometric so each drag step changes

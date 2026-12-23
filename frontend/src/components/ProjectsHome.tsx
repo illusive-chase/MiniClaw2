@@ -79,7 +79,7 @@ import { FILL_MS, useHomeGestures, type GestureTarget } from "./home/useHomeGest
 import { useHomeSync } from "./home/useHomeSync";
 import { SegmentedControl } from "./SegmentedControl";
 import { TimelineView } from "./timeline/TimelineView";
-import { getTimeline, readHomeView, todayKey, todoUrgency, writeHomeView, type HomeView } from "../timeline";
+import { readHomeView, writeHomeView, type HomeView } from "../timeline";
 
 type Props = {
   onOpen: (session: SessionInfo) => void;
@@ -149,13 +149,11 @@ function cornerMark(
   badges: SlotBadges,
   unbound: boolean,
   sync?: ProjectSyncEntry,
-  deadline?: "overdue" | "soon",
 ): CornerMark {
   if (unbound) return { kind: "unbound" };
   if (badges.waiting > 0) return { kind: "waiting", count: badges.waiting };
   if (badges.errors > 0) return { kind: "error" };
   if (sync?.state === "overdue") return { kind: "unsynced" };
-  if (deadline) return { kind: "deadline", overdue: deadline === "overdue" };
   return null;
 }
 
@@ -185,30 +183,6 @@ export function ProjectsHome({
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<HomeView>(() => readHomeView());
   useEffect(() => writeHomeView(view), [view]);
-  /* Grid corner dot for timeline deadlines. A one-day timeline read carries
-   * every schedule entry; a failure just leaves the dots off. */
-  const [deadlines, setDeadlines] = useState<Map<string, "overdue" | "soon">>(() => new Map());
-  useEffect(() => {
-    if (view !== "grid") return;
-    let cancelled = false;
-    const day = todayKey();
-    getTimeline(day, day)
-      .then((snapshot) => {
-        if (cancelled) return;
-        const next = new Map<string, "overdue" | "soon">();
-        for (const entry of snapshot.entries) {
-          if (!entry.project_id) continue;
-          const urgency = todoUrgency(entry, day);
-          if (urgency === "overdue") next.set(entry.project_id, "overdue");
-          else if (urgency === "soon" && !next.has(entry.project_id)) next.set(entry.project_id, "soon");
-        }
-        setDeadlines(next);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [view, sessions]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const projectSync = useMemo(
     () => new Map((syncOverview?.projects ?? []).map((entry) => [entry.id, entry])),
@@ -625,8 +599,6 @@ export function ProjectsHome({
     const unbound = !session.bound_here;
     const sync = session.archived_at ? undefined : projectSync.get(session.id);
     const parts = statusParts(projectBadges, { unbound });
-    const deadline = deadlines.get(session.id);
-    if (deadline) parts.push(deadline === "overdue" ? "有待办已逾期" : "有待办临近截止");
     if (sync && sync.state !== "clean") parts.push(projectDebtText(sync));
     parts.push(
       session.archived_at
@@ -644,7 +616,7 @@ export function ProjectsHome({
         label={displayName(session)}
         title={`${displayName(session)}\n${parts.join(" · ")}${draggable ? "\n拖动排列；拖到另一个项目上建组" : ""}`}
         ariaLabel={`${displayName(session)}，${parts.join(" · ")}`}
-        mark={cornerMark(projectBadges, unbound, sync, deadlines.get(session.id))}
+        mark={cornerMark(projectBadges, unbound, sync)}
         running={projectBadges.running > 0}
         dimmed={unbound || !!session.archived_at}
         draggable={draggable}

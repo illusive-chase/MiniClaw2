@@ -148,11 +148,9 @@ from .sync_overview import SyncOverview
 from .tags import Tag
 from .home_layout import HomeConflictError, HomeItem, HomeLayout
 from .timeline import (
-    EntryType,
-    ScheduleConflictError,
+    Plan,
     TimelineConflictError,
     TimelineWatch,
-    TodoState,
 )
 from .project_icons import ProjectIcon, default_project_icon
 from .templates import (
@@ -378,45 +376,46 @@ class ReplaceTimelineWatchRequest(BaseModel):
     hidden_lanes: list[str] = Field(default_factory=list)
 
 
-class CreateScheduleEntryRequest(BaseModel):
+class CreatePlanRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    type: EntryType
+    project_id: str | None = None
     title: str
     body: str = ""
-    project_id: str | None = None
-    planspace_id: str | None = None
-    date: str | None = None
+    date_start: str
     date_end: str | None = None
-    todo_state: TodoState | None = None
-    linked_node_ids: list[str] = Field(default_factory=list)
-    drafted_by_assistant: bool = False
+    depends_on: list[str] = Field(default_factory=list)
+    node_ids: list[str] = Field(default_factory=list)
 
 
-class UpdateScheduleEntryRequest(BaseModel):
+class UpdatePlanRequest(BaseModel):
     """Partial update; only fields present in the body change."""
 
     model_config = ConfigDict(extra="forbid")
 
     base_updated_at: float
-    type: EntryType | None = None
+    project_id: str | None = None
     title: str | None = None
     body: str | None = None
-    project_id: str | None = None
-    planspace_id: str | None = None
-    date: str | None = None
+    date_start: str | None = None
     date_end: str | None = None
-    todo_state: TodoState | None = None
-    linked_node_ids: list[str] | None = None
+    depends_on: list[str] | None = None
+    node_ids: list[str] | None = None
 
 
-class DispatchScheduleEntryRequest(BaseModel):
+class PlanNodesRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     base_updated_at: float
-    #: ``None`` creates a new direction named ``new_direction_title``.
-    planspace_id: str | None = None
-    new_direction_title: str | None = None
+    node_ids: list[str]
+
+
+class TimelineMetaRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_previews: dict[str, str] | None = None
+    node_order: dict[str, list[str]] | None = None
+    plan_order: list[str] | None = None
 
 
 class HomeLayoutResponse(BaseModel):
@@ -2013,19 +2012,15 @@ def create_app(
 
     @app.get("/timeline", response_model=dict[str, Any])
     def get_timeline(
-        start: str,
-        end: str,
         tz_offset: int = 0,
     ) -> dict[str, Any]:
-        """Watched projects' derived activity plus every schedule entry.
+        """Watched projects' visible node graph, every Plan, and ordering meta.
 
         ``tz_offset`` is the viewer's ``Date#getTimezoneOffset()``, so a step
         that finished at 01:00 local lands on the viewer's calendar day.
         """
         try:
-            return registry.timeline_snapshot(
-                start=start, end=end, tz_offset_minutes=tz_offset
-            )
+            return registry.timeline_snapshot(tz_offset_minutes=tz_offset)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -2052,61 +2047,86 @@ def create_app(
             "hidden_lanes": saved.hidden_lanes,
         }
 
-    @app.post("/schedule", response_model=dict[str, Any])
-    def create_schedule_entry(req: CreateScheduleEntryRequest) -> dict[str, Any]:
+    @app.put("/timeline/meta/{key}", response_model=dict[str, Any])
+    def put_timeline_meta(key: str, req: TimelineMetaRequest) -> dict[str, Any]:
         try:
-            entry = registry.create_schedule_entry(req.model_dump())
+            meta = registry.update_timeline_meta(
+                key,
+                user_previews=req.user_previews,
+                node_order=req.node_order,
+                plan_order=req.plan_order,
+            )
         except (ValueError, ValidationError) as exc:
             raise HTTPException(400, str(exc)) from exc
-        return entry.model_dump()
+        return meta.model_dump()
 
-    @app.patch("/schedule/{entry_id}", response_model=dict[str, Any])
-    def update_schedule_entry(entry_id: str, req: UpdateScheduleEntryRequest) -> dict[str, Any]:
+    @app.post("/plans", response_model=dict[str, Any])
+    def create_plan(req: CreatePlanRequest) -> dict[str, Any]:
+        fields = req.model_dump()
+        if fields["date_end"] is None:
+            fields["date_end"] = fields["date_start"]
+        try:
+            plan = registry.create_plan(fields)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return plan.model_dump()
+
+    @app.patch("/plans/{plan_id}", response_model=dict[str, Any])
+    def update_plan(plan_id: str, req: UpdatePlanRequest) -> dict[str, Any]:
         fields = {
             key: getattr(req, key)
             for key in req.model_fields_set
             if key != "base_updated_at"
         }
         try:
-            entry = registry.update_schedule_entry(
-                entry_id, fields, base_updated_at=req.base_updated_at
+            plan = registry.update_plan(
+                plan_id, fields, base_updated_at=req.base_updated_at
             )
-        except ScheduleConflictError as exc:
+        except TimelineConflictError as exc:
             raise HTTPException(409, str(exc)) from exc
         except (ValueError, ValidationError) as exc:
             raise HTTPException(400, str(exc)) from exc
-        if entry is None:
-            raise HTTPException(404, "schedule entry not found")
-        return entry.model_dump()
+        if plan is None:
+            raise HTTPException(404, "plan not found")
+        return plan.model_dump()
 
-    @app.delete("/schedule/{entry_id}", status_code=204)
-    def delete_schedule_entry(entry_id: str) -> Response:
+    @app.delete("/plans/{plan_id}", status_code=204)
+    def delete_plan(plan_id: str) -> Response:
         try:
-            deleted = registry.delete_schedule_entry(entry_id)
+            deleted = registry.delete_plan(plan_id)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         if not deleted:
-            raise HTTPException(404, "schedule entry not found")
+            raise HTTPException(404, "plan not found")
         return Response(status_code=204)
 
-    @app.post("/schedule/{entry_id}/dispatch", response_model=dict[str, Any])
-    async def dispatch_schedule_entry(
-        entry_id: str, req: DispatchScheduleEntryRequest
-    ) -> dict[str, Any]:
+    @app.post("/plans/{plan_id}/nodes", response_model=dict[str, Any])
+    def bind_plan_nodes(plan_id: str, req: PlanNodesRequest) -> dict[str, Any]:
         try:
-            entry, node = registry.dispatch_schedule_entry(
-                entry_id,
-                planspace_id=req.planspace_id,
-                new_direction_title=req.new_direction_title,
-                base_updated_at=req.base_updated_at,
+            plan = registry.bind_plan_nodes(
+                plan_id, req.node_ids, base_updated_at=req.base_updated_at
             )
-        except KeyError as exc:
-            raise HTTPException(404, "schedule entry not found") from exc
-        except ScheduleConflictError as exc:
+        except TimelineConflictError as exc:
             raise HTTPException(409, str(exc)) from exc
         except (ValueError, ValidationError) as exc:
             raise HTTPException(400, str(exc)) from exc
-        return {"entry": entry.model_dump(), "node": node.model_dump()}
+        if plan is None:
+            raise HTTPException(404, "plan not found")
+        return plan.model_dump()
+
+    @app.delete("/plans/{plan_id}/nodes", response_model=dict[str, Any])
+    def unbind_plan_nodes(plan_id: str, req: PlanNodesRequest) -> dict[str, Any]:
+        try:
+            plan = registry.unbind_plan_nodes(
+                plan_id, req.node_ids, base_updated_at=req.base_updated_at
+            )
+        except TimelineConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if plan is None:
+            raise HTTPException(404, "plan not found")
+        return plan.model_dump()
 
     @app.get("/tags", response_model=list[Tag])
     def list_tags() -> list[Tag]:

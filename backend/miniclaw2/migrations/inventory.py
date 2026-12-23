@@ -70,6 +70,13 @@ def scope_for(relative: Path, *, external: bool = False) -> Scope | None:
         return "shared"
     if len(relative.parts) == 2 and relative.parts[0] == "schedule" and relative.suffix == ".json":
         return "shared"
+    if (
+        len(relative.parts) == 3
+        and relative.parts[0] == "timeline"
+        and relative.parts[1] in {"plans", "meta"}
+        and relative.suffix == ".json"
+    ):
+        return "shared"
     if relative.parts[0] in {"projects", "contextspace"} or relative.name in {
         "config.json", "tags.json", "home.json", "timeline.json", ".gitignore",
     }:

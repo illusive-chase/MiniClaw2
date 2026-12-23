@@ -21,8 +21,6 @@ export type CornerMark =
   | { kind: "unbound" }
   /** Unpushed project work older than the host's threshold. */
   | { kind: "unsynced" }
-  /** A timeline todo is overdue (`overdue`) or due within two days. */
-  | { kind: "deadline"; overdue: boolean }
   | null;
 
 /* A rounded square 6px outside the 64px tile, stroked from 12 o'clock
@@ -139,14 +137,6 @@ export function CornerBadge({ mark }: { mark: CornerMark }) {
   if (!mark) return null;
   if (mark.kind === "unsynced") {
     return <span className="home-badge home-badge-dot bg-state-error" aria-hidden="true" />;
-  }
-  if (mark.kind === "deadline") {
-    return (
-      <span
-        className={"home-badge home-badge-dot " + (mark.overdue ? "bg-state-error" : "bg-state-waiting")}
-        aria-hidden="true"
-      />
-    );
   }
   if (mark.kind === "unbound") {
     return (

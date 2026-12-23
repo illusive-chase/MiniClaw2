@@ -24,6 +24,7 @@ export default defineConfig({
       "/meeting": backendUrl,
       "/migrations": backendUrl,
       "/model-presets": backendUrl,
+      "/plans": backendUrl,
       "/principles": backendUrl,
       "/remote-answers": backendUrl,
       "/schedule": backendUrl,

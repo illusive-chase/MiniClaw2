@@ -94,16 +94,19 @@ from .home_layout import (
     save_home,
 )
 from .timeline import (
-    ScheduleConflictError,
-    ScheduleEntry,
+    Plan,
     TimelineConflictError,
+    TimelineMeta,
     TimelineWatch,
-    delete_entry_file,
-    list_entries as list_schedule_entries,
-    load_entry as load_schedule_entry,
+    delete_plan_file,
+    list_meta as list_timeline_meta,
+    list_plans,
+    load_meta,
+    load_plan,
     load_timeline,
     reconcile_timeline,
-    save_entry as save_schedule_entry,
+    save_meta,
+    save_plan,
     save_timeline,
 )
 
@@ -630,42 +633,61 @@ class Store:
         self.sync.schedule_commit("update timeline watch list")
         return watch
 
-    def list_schedule(self) -> list[ScheduleEntry]:
-        return list_schedule_entries(self.root)
+    # ---- plans and per-project timeline metadata ----
 
-    def load_schedule_entry(self, entry_id: str) -> ScheduleEntry | None:
-        return load_schedule_entry(self.root, entry_id)
+    def list_plans(self) -> list[Plan]:
+        return list_plans(self.root)
 
-    def write_schedule_entry(
+    def load_plan(self, plan_id: str) -> Plan | None:
+        return load_plan(self.root, plan_id)
+
+    def write_plan(
         self,
-        entry: ScheduleEntry,
+        plan: Plan,
         *,
         base_updated_at: float | None = None,
         message: str,
-    ) -> ScheduleEntry:
-        """Create or replace one entry; ``base_updated_at`` guards an edit."""
+    ) -> Plan:
+        """Create or replace one Plan; ``base_updated_at`` guards an edit."""
         self.assert_writable()
         if base_updated_at is not None:
-            current = load_schedule_entry(self.root, entry.id)
+            current = load_plan(self.root, plan.id)
             if current is None or current.updated_at != base_updated_at:
-                raise ScheduleConflictError("schedule entry changed since it was read")
-        if not entry.origin_machine_id:
-            entry = entry.model_copy(update={"origin_machine_id": self.machine.id})
-        save_schedule_entry(self.root, entry)
+                raise TimelineConflictError("plan changed since it was read")
+        if not plan.origin_machine_id:
+            plan = plan.model_copy(update={"origin_machine_id": self.machine.id})
+        save_plan(self.root, plan)
         self.sync.schedule_commit(message)
-        return entry
+        return plan
 
-    def delete_schedule_entry(self, entry_id: str) -> bool:
+    def delete_plan(self, plan_id: str) -> bool:
         self.assert_writable()
-        deleted = delete_entry_file(self.root, entry_id)
+        deleted = delete_plan_file(self.root, plan_id)
         if deleted:
-            self.sync.schedule_commit(f"delete schedule entry {entry_id}")
+            self.sync.schedule_commit(f"delete plan {plan_id}")
         return deleted
 
-    def _delete_project_schedule(self, pid: str) -> None:
-        for entry in list_schedule_entries(self.root):
-            if entry.project_id == pid:
-                delete_entry_file(self.root, entry.id)
+    def _delete_project_timeline(self, pid: str) -> None:
+        for plan in list_plans(self.root):
+            if plan.project_id == pid:
+                delete_plan_file(self.root, plan.id)
+        meta_path = self.root / "timeline" / "meta" / f"{pid}.json"
+        if meta_path.exists():
+            meta_path.unlink()
+
+    def timeline_meta(self, key: str) -> TimelineMeta:
+        return load_meta(self.root, key)
+
+    def list_timeline_meta(self) -> dict[str, TimelineMeta]:
+        return list_timeline_meta(self.root)
+
+    def write_timeline_meta(
+        self, key: str, meta: TimelineMeta, *, message: str
+    ) -> TimelineMeta:
+        self.assert_writable()
+        save_meta(self.root, key, meta)
+        self.sync.schedule_commit(message)
+        return meta
 
     def create_project(self, project: Project) -> Project:
         self.assert_writable()
@@ -1107,7 +1129,7 @@ class Store:
             return False
         shutil.rmtree(d)
         self.remove_project_from_home(pid)
-        self._delete_project_schedule(pid)
+        self._delete_project_timeline(pid)
         self._last_activity_index.pop(pid, None)
         self._node_summary_index.pop(pid, None)
         self.sync.schedule_commit(f"delete project {pid}")

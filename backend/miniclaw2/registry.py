@@ -102,16 +102,21 @@ from .runner import NodeRunner
 from .home_layout import HomeLayout
 from .timeline import (
     DEFAULT_WATCH_COUNT,
-    ScheduleConflictError,
-    SCHEDULE_PROPOSER_PREFIX,
-    RowActivity,
-    ScheduleEntry,
+    VIRTUAL_PROJECT_KEY,
+    VISIBLE_STATES,
+    OrderEntry,
+    Plan,
+    TimelineConflictError,
+    TimelineMeta,
     TimelineNodeIndex,
     TimelineWatch,
-    accumulate,
-    day_range,
-    dispatch_state,
-    new_entry_id,
+    UserPreview,
+    default_preview,
+    local_day,
+    new_plan_id,
+    node_day,
+    plan_has_cycle,
+    visible_upstream,
 )
 from .project_icons import ProjectIcon, default_project_icon, require_known_icon
 from .store import Store
@@ -1354,31 +1359,37 @@ class ProjectRegistry:
     def timeline_snapshot(
         self,
         *,
-        start: str,
-        end: str,
-        tz_offset_minutes: int,
+        start: str | None = None,
+        end: str | None = None,
+        tz_offset_minutes: int = 0,
     ) -> dict[str, Any]:
-        """Watch list, derived per-day activity, and the schedule entries.
+        """Watched projects' visible node graph, every Plan, and ordering meta.
 
-        Activity covers watched projects only; entries are returned in full
-        (they are few, and an entry on an unwatched project still matters to
-        the deadline view). Every dispatched todo gets a derived execution
-        state from the nodes it points at.
+        Node visibility is deterministic: finished work and anything active,
+        never Git ops, drafts, failures, or nodes in a hidden lane. Hidden
+        nodes are contracted out of dependency and resume edges so the chain
+        stays connected. A node bound to two Plans by concurrent edits belongs
+        to the newer Plan.
         """
-        first, last = day_range(start, end)
+        if start is not None and end is not None:
+            day_range(start, end)
         watch = self.timeline_watch()
         hidden = set(watch.hidden_lanes)
         root = self.store.root
         context_root = contextspace_root(root)
+        today = local_day(time.time(), tz_offset_minutes)
         self._timeline_index.retain_projects({rt.project.id for rt in self._runtimes.values()})
-        node_states: dict[tuple[str, str], str] = {}
+        metas = self.store.list_timeline_meta()
         rows: list[dict[str, Any]] = []
+        node_owner: dict[str, str] = {}
         for project_id in watch.projects:
             rt = self._runtimes.get(project_id)
             if rt is None:
                 continue
             project = rt.project
             payloads = self._timeline_index.payloads(root, project_id)
+            previews = self._timeline_index.previews(root, project_id)
+            by_id = {str(payload.get("id")): payload for payload in payloads if payload.get("id")}
             lane_ids: list[str] = []
             try:
                 lane_ids = list_project_planspace_ids(project, context_root)
@@ -1389,22 +1400,9 @@ class ProjectRegistry:
                 for lane_id in lane_ids
                 if read_planspace_archived(project, lane_id, store_root=root)
             }
-            activity: dict[str, RowActivity] = {}
-            for payload in payloads:
-                node_states[(project_id, str(payload.get("id")))] = str(payload.get("state"))
-                lane = payload.get("planspace_id")
-                if isinstance(lane, str) and lane in archived_lanes:
-                    continue
-                accumulate(
-                    activity,
-                    payload,
-                    lane_key=lane if isinstance(lane, str) and lane else None,
-                    start=first,
-                    end=last,
-                    tz_offset_minutes=tz_offset_minutes,
-                )
             lanes: list[dict[str, Any]] = []
             hidden_lanes: list[dict[str, Any]] = []
+            lane_color: dict[str, str | None] = {}
             for lane_id in lane_ids:
                 if lane_id in archived_lanes:
                     continue
@@ -1412,49 +1410,89 @@ class ProjectRegistry:
                     title = planspace_display_title(context_root, lane_id)
                 except Exception:  # noqa: BLE001
                     title = None
-                if lane_id in hidden:
-                    # Kept out of the rows but named here, so restoring it is
-                    # one click and its entries never look deleted.
-                    hidden_lanes.append({
-                        "planspace_id": lane_id,
-                        "title": title or lane_id.rsplit(".", 1)[-1],
-                    })
-                    continue
-                lanes.append({
+                lane_color[lane_id] = _planspace_color(context_root, lane_id)
+                entry = {
                     "planspace_id": lane_id,
                     "title": title or lane_id.rsplit(".", 1)[-1],
-                    **_row_payload(activity.get(lane_id)),
+                    "color": lane_color[lane_id],
+                }
+                if lane_id in hidden:
+                    hidden_lanes.append(entry)
+                else:
+                    lanes.append(entry)
+            visible: list[dict[str, Any]] = []
+            for payload in payloads:
+                node_id = str(payload.get("id"))
+                state = payload.get("state")
+                if state not in VISIBLE_STATES:
+                    continue
+                if payload.get("kind") == "op":
+                    continue
+                lane = payload.get("planspace_id")
+                if isinstance(lane, str) and lane and (
+                    lane in archived_lanes or lane in hidden
+                ):
+                    continue
+                visible.append(payload)
+            visible_ids = {str(payload.get("id")) for payload in visible}
+            meta = metas.get(project_id) or TimelineMeta()
+            nodes: list[dict[str, Any]] = []
+            for payload in visible:
+                node_id = str(payload.get("id"))
+                deps, resumes = visible_upstream(payload, by_id, visible_ids)
+                fields = previews.get(node_id)
+                default_text = default_preview(payload, fields)
+                override = meta.user_previews.get(node_id)
+                user_text = override.text.strip() if override else ""
+                lane = payload.get("planspace_id")
+                nodes.append({
+                    "id": node_id,
+                    "state": payload.get("state"),
+                    "category": payload.get("category"),
+                    "kind": payload.get("kind"),
+                    "planspace_id": lane if isinstance(lane, str) and lane else None,
+                    "lane_color": lane_color.get(lane) if isinstance(lane, str) else None,
+                    "day": node_day(
+                        payload, tz_offset_minutes=tz_offset_minutes, today=today
+                    ),
+                    "preview": user_text or default_text,
+                    "default_preview": default_text,
+                    "user_preview": user_text,
+                    "motivation": (fields or {}).get("motivation", ""),
+                    "summary": (fields or {}).get("summary", ""),
+                    "next_implications": (fields or {}).get("next_implications", ""),
+                    "deps": deps,
+                    "resumes": resumes,
+                    "created_at": payload.get("created_at"),
+                    "started_at": payload.get("started_at"),
+                    "finished_at": payload.get("finished_at"),
                 })
+                node_owner[node_id] = project_id
+            nodes.sort(key=lambda item: (str(item["day"]), float(item["created_at"] or 0), item["id"]))
             rows.append({
                 "project_id": project_id,
                 "name": project.name or "",
                 "icon": project.icon.model_dump(),
                 "bound_here": self.is_native_project(project),
-                **_row_payload(activity.get("")),
                 "lanes": lanes,
                 "hidden_lanes": hidden_lanes,
+                "nodes": nodes,
             })
 
-        entries: list[dict[str, Any]] = []
-        for entry in self.store.list_schedule():
-            if entry.project_id is not None and entry.project_id not in self._runtimes:
-                continue
-            payload = entry.model_dump()
-            if entry.dispatched_node_ids and entry.project_id:
-                if entry.project_id not in {row["project_id"] for row in rows}:
-                    for raw in self._timeline_index.payloads(root, entry.project_id):
-                        node_states[(entry.project_id, str(raw.get("id")))] = str(raw.get("state"))
-                states = [
-                    node_states.get((entry.project_id, node_id), "missing")
-                    for node_id in entry.dispatched_node_ids
-                ]
-                payload["dispatch_state"] = dispatch_state(states)
-                payload["dispatch_node_states"] = dict(zip(entry.dispatched_node_ids, states))
-            else:
-                payload["dispatch_state"] = None
-                payload["dispatch_node_states"] = {}
-            entries.append(payload)
-
+        plans = self._effective_plans(node_owner)
+        meta_payload: dict[str, Any] = {}
+        for key in {*metas.keys(), *[row["project_id"] for row in rows], VIRTUAL_PROJECT_KEY}:
+            meta = metas.get(key) or TimelineMeta()
+            meta_payload[key] = {
+                "user_previews": {
+                    node_id: entry.model_dump()
+                    for node_id, entry in meta.user_previews.items()
+                },
+                "node_order": {
+                    day: entry.model_dump() for day, entry in meta.node_order.items()
+                },
+                "plan_order": meta.plan_order.model_dump(),
+            }
         return {
             "watch": {
                 "version": watch.version,
@@ -1463,133 +1501,214 @@ class ProjectRegistry:
                 "auto_ordered": watch.auto_ordered,
                 "hidden_lanes": watch.hidden_lanes,
             },
-            "range": {"start": first, "end": last},
+            "range": {"start": start, "end": end},
+            "today": today,
             "rows": rows,
-            "entries": entries,
+            "plans": plans,
+            "meta": meta_payload,
             "generated_at": time.time(),
         }
 
-    def _check_entry_scope(self, entry: ScheduleEntry) -> None:
-        if entry.project_id is None:
-            return
-        rt = self._runtimes.get(entry.project_id)
-        if rt is None:
-            raise ValueError("project not found")
-        if entry.planspace_id is not None:
-            lanes = list_project_planspace_ids(rt.project, contextspace_root(self.store.root))
-            if entry.planspace_id not in lanes:
-                raise ValueError("direction does not belong to this project")
+    def _effective_plans(self, node_owner: dict[str, str]) -> list[dict[str, Any]]:
+        """Plans with node bindings settled: one node, one Plan (newer wins)."""
+        stored = [
+            plan for plan in self.store.list_plans()
+            if plan.project_id is None or plan.project_id in self._runtimes
+        ]
+        ordered = sorted(stored, key=lambda plan: (-plan.updated_at, plan.id))
+        claimed: set[str] = set()
+        effective: dict[str, list[str]] = {}
+        for plan in ordered:
+            kept: list[str] = []
+            for node_id in plan.node_ids:
+                if plan.project_id is None or node_owner.get(node_id) != plan.project_id:
+                    continue
+                if node_id in claimed:
+                    continue
+                claimed.add(node_id)
+                kept.append(node_id)
+            effective[plan.id] = kept
+        out: list[dict[str, Any]] = []
+        for plan in stored:
+            payload = plan.model_dump()
+            payload["node_ids"] = effective.get(plan.id, [])
+            out.append(payload)
+        return out
 
-    def create_schedule_entry(self, fields: dict[str, Any]) -> ScheduleEntry:
+    def _check_plan_scope(self, plan: Plan) -> None:
+        if plan.project_id is None:
+            if plan.node_ids:
+                raise ValueError("a plan outside a project cannot bind nodes")
+            return
+        if plan.project_id not in self._runtimes:
+            raise ValueError("project not found")
+        plans = {item.id: item for item in self.store.list_plans()}
+        for dep in plan.depends_on:
+            if dep not in plans or dep == plan.id:
+                raise ValueError(f"unknown plan dependency: {dep}")
+        edges = {plan_id: set(item.depends_on) for plan_id, item in plans.items()}
+        edges[plan.id] = set(plan.depends_on)
+        if plan_has_cycle(edges):
+            raise ValueError("plan dependencies would form a cycle")
+        if plan.node_ids:
+            visible = {
+                str(node.id)
+                for node in self.store.list_nodes(plan.project_id)
+                if node.state.value in VISIBLE_STATES and node.kind.value != "op"
+            }
+            foreign = [node_id for node_id in plan.node_ids if node_id not in visible]
+            if foreign:
+                raise ValueError(
+                    f"nodes cannot be bound to this plan: {', '.join(foreign)}"
+                )
+
+    def _detach_nodes_from_other_plans(
+        self, node_ids: set[str], *, keep_plan_id: str | None
+    ) -> None:
+        """A node belongs to at most one Plan; binding moves it off the rest."""
+        for other in self.store.list_plans():
+            if other.id == keep_plan_id:
+                continue
+            if not node_ids.intersection(other.node_ids):
+                continue
+            updated = other.model_copy(update={
+                "node_ids": [n for n in other.node_ids if n not in node_ids],
+                "updated_at": max(time.time(), other.updated_at + 0.001),
+            })
+            self.store.write_plan(
+                Plan.model_validate(updated.model_dump()),
+                message=f'update plan "{updated.title}"',
+            )
+
+    def create_plan(self, fields: dict[str, Any]) -> Plan:
         moment = time.time()
-        entry = ScheduleEntry.model_validate({
+        plan = Plan.model_validate({
             **fields,
-            "id": new_entry_id(),
-            "dispatched_node_ids": [],
+            "id": new_plan_id(),
+            "depends_on": fields.get("depends_on") or [],
+            "node_ids": fields.get("node_ids") or [],
             "created_at": moment,
             "updated_at": moment,
             "origin_machine_id": self.store.machine.id,
         })
-        self._check_entry_scope(entry)
-        return self.store.write_schedule_entry(
-            entry, message=f'add {entry.type} "{entry.title}"'
+        self._check_plan_scope(plan)
+        self._detach_nodes_from_other_plans(set(plan.node_ids), keep_plan_id=plan.id)
+        return self.store.write_plan(
+            plan, message=f'add plan "{plan.title}"'
         )
 
-    def update_schedule_entry(
+    def update_plan(
         self,
-        entry_id: str,
+        plan_id: str,
         fields: dict[str, Any],
         *,
         base_updated_at: float,
-    ) -> ScheduleEntry | None:
-        current = self.store.load_schedule_entry(entry_id)
+    ) -> Plan | None:
+        current = self.store.load_plan(plan_id)
         if current is None:
             return None
-        protected = {"id", "created_at", "updated_at", "origin_machine_id", "dispatched_node_ids"}
+        protected = {"id", "created_at", "updated_at", "origin_machine_id"}
         changes = {key: value for key, value in fields.items() if key not in protected}
-        if current.dispatched_node_ids and (
-            changes.get("project_id", current.project_id) != current.project_id
-            or changes.get("type", current.type) != current.type
-        ):
-            raise ValueError("a dispatched todo cannot move to another project or change type")
-        updated = ScheduleEntry.model_validate({
-            **current.model_dump(),
-            **changes,
+        merged = {**current.model_dump(), **changes}
+        if merged.get("project_id") != current.project_id and merged.get("node_ids") is None:
+            merged["node_ids"] = []
+        if merged.get("project_id") != current.project_id:
+            # Moving a Plan to another project (or the virtual row) drops the
+            # bindings that no longer belong to it.
+            merged["node_ids"] = [
+                node_id for node_id in merged.get("node_ids") or []
+                if merged.get("project_id") is not None
+                and self._node_in_project(merged["project_id"], node_id)
+            ]
+        updated = Plan.model_validate({
+            **merged,
             "updated_at": max(time.time(), current.updated_at + 0.001),
         })
-        self._check_entry_scope(updated)
-        return self.store.write_schedule_entry(
+        self._check_plan_scope(updated)
+        self._detach_nodes_from_other_plans(set(updated.node_ids), keep_plan_id=updated.id)
+        return self.store.write_plan(
             updated,
             base_updated_at=base_updated_at,
-            message=f'update {updated.type} "{updated.title}"',
+            message=f'update plan "{updated.title}"',
         )
 
-    def delete_schedule_entry(self, entry_id: str) -> bool:
-        return self.store.delete_schedule_entry(entry_id)
+    def _node_in_project(self, project_id: str, node_id: str) -> bool:
+        node = self.store.load_node(project_id, node_id)
+        return node is not None and node.state.value in VISIBLE_STATES and node.kind.value != "op"
 
-    def dispatch_schedule_entry(
+    def delete_plan(self, plan_id: str) -> bool:
+        return self.store.delete_plan(plan_id)
+
+    def bind_plan_nodes(
+        self, plan_id: str, node_ids: list[str], *, base_updated_at: float
+    ) -> Plan | None:
+        current = self.store.load_plan(plan_id)
+        if current is None:
+            return None
+        if current.project_id is None:
+            raise ValueError("a plan outside a project cannot bind nodes")
+        for node_id in node_ids:
+            if not self._node_in_project(current.project_id, node_id):
+                raise ValueError(f"node does not belong to this plan's project: {node_id}")
+        merged = list(dict.fromkeys([*current.node_ids, *node_ids]))
+        return self.update_plan(
+            plan_id, {"node_ids": merged}, base_updated_at=base_updated_at
+        )
+
+    def unbind_plan_nodes(
+        self, plan_id: str, node_ids: list[str], *, base_updated_at: float
+    ) -> Plan | None:
+        current = self.store.load_plan(plan_id)
+        if current is None:
+            return None
+        drop = set(node_ids)
+        merged = [node_id for node_id in current.node_ids if node_id not in drop]
+        return self.update_plan(
+            plan_id, {"node_ids": merged}, base_updated_at=base_updated_at
+        )
+
+    def update_timeline_meta(
         self,
-        entry_id: str,
+        key: str,
         *,
-        planspace_id: str | None,
-        new_direction_title: str | None = None,
-        base_updated_at: float,
-    ) -> tuple[ScheduleEntry, Node]:
-        """Turn a todo into a pending step in one of its project's directions.
-
-        The virtual's draft is a copy of the todo, not a live link: editing
-        either afterwards does not touch the other. Whether the step runs is
-        still the direction's own manual/auto mode.
-        """
-        entry = self.store.load_schedule_entry(entry_id)
-        if entry is None:
-            raise KeyError(entry_id)
-        if entry.updated_at != base_updated_at:
-            raise ScheduleConflictError("schedule entry changed since it was read")
-        if entry.type != "todo" or entry.project_id is None:
-            raise ValueError("only a project todo can be dispatched")
-        if entry.todo_state != "open":
-            raise ValueError("only an open todo can be dispatched")
-        pid = entry.project_id
-        rt = self._runtimes.get(pid)
-        if rt is None:
-            raise ValueError("project not found")
-        self.require_unarchived(pid)
-        draft = entry.title if not entry.body.strip() else f"{entry.title}\n\n{entry.body.strip()}"
-        if planspace_id is None:
-            title = (new_direction_title or entry.title).strip()
-            plug_id = create_planspace(
-                rt.project,
-                title=title,
-                mode=PlanspaceMode.MANUAL,
-                store_root=self.store.root,
-                seed_text=draft,
-            )
-            self.store.update_project(rt.project)
-            planspace_id = plug_id
-        else:
-            self.require_unarchived_lane(rt.project, planspace_id)
-        node = self.create_virtual(
-            pid,
-            prompt_draft=draft,
-            category=Category.REGULAR,
-            motivation=f"来自时间线 todo：{entry.title}",
-            planspace_id=planspace_id,
-            _proposed_by=f"{SCHEDULE_PROPOSER_PREFIX}{entry.id}",
-        )
-        if node is None:
-            raise ValueError("project runtime is unavailable")
-        updated = entry.model_copy(update={
-            "dispatched_node_ids": [*entry.dispatched_node_ids, node.id],
-            "planspace_id": entry.planspace_id or planspace_id,
-            "updated_at": max(time.time(), entry.updated_at + 0.001),
+        user_previews: dict[str, str] | None = None,
+        node_order: dict[str, list[str]] | None = None,
+        plan_order: list[str] | None = None,
+    ) -> TimelineMeta:
+        """Merge stamped entries into one project's timeline metadata."""
+        meta = self.store.timeline_meta(key)
+        moment = time.time()
+        payload = meta.model_dump()
+        previews = dict(payload["user_previews"])
+        for node_id, text in (user_previews or {}).items():
+            cleaned = text.strip()
+            if not cleaned:
+                previews.pop(node_id, None)
+                continue
+            previews[node_id] = UserPreview(
+                text=cleaned, updated_at=max(moment, _next_stamp(previews.get(node_id)))
+            ).model_dump()
+        orders = dict(payload["node_order"])
+        for day, ids in (node_order or {}).items():
+            orders[day] = OrderEntry(
+                ids=list(dict.fromkeys(ids)),
+                updated_at=max(moment, _next_stamp(orders.get(day))),
+            ).model_dump()
+        plan_entry = payload["plan_order"]
+        if plan_order is not None:
+            plan_entry = OrderEntry(
+                ids=list(dict.fromkeys(plan_order)),
+                updated_at=max(moment, _next_stamp(plan_entry)),
+            ).model_dump()
+        updated = TimelineMeta.model_validate({
+            "version": 1,
+            "user_previews": previews,
+            "node_order": orders,
+            "plan_order": plan_entry,
         })
-        saved = self.store.write_schedule_entry(
-            ScheduleEntry.model_validate(updated.model_dump()),
-            base_updated_at=base_updated_at,
-            message=f'dispatch todo "{entry.title}"',
+        return self.store.write_timeline_meta(
+            key, updated, message="update timeline meta"
         )
-        return saved, node
 
     def home_layout(self) -> HomeLayout:
         return self.store.reconcile_home(self._active_project_ids())
@@ -4314,18 +4433,19 @@ class ProjectRegistry:
         return False
 
 
-def _row_payload(activity: RowActivity | None) -> dict[str, Any]:
-    if activity is None:
-        return {"days": {}, "waiting": [], "running": 0, "last_activity_at": None}
-    return {
-        "days": {
-            day: {
-                "done": cell.done,
-                "samples": cell.samples,
-            }
-            for day, cell in activity.days.items()
-        },
-        "waiting": activity.waiting,
-        "running": activity.running,
-        "last_activity_at": activity.last_activity_at,
-    }
+def _next_stamp(entry: dict[str, Any] | None) -> float:
+    if not entry:
+        return 0.0
+    value = entry.get("updated_at")
+    return float(value) + 0.001 if isinstance(value, (int, float)) else 0.0
+
+
+def _planspace_color(context_root: Path, lane_id: str) -> str | None:
+    """The lane's named color from its manifest, if it declares one."""
+    try:
+        from .contextspace import _plug_manifest
+
+        value = _plug_manifest(context_root, lane_id).get("color")
+        return value if isinstance(value, str) and value else None
+    except Exception:  # noqa: BLE001
+        return None
