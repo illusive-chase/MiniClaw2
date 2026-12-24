@@ -901,8 +901,8 @@ html.dark .home-folder-tile .home-mini {
 /* A root-grid folder spans 2×2 cells; its tile covers the four 64px tiles it
  * replaces, gaps included (`BLOCK_TILE` in homeLayout.ts). */
 .home-cell[data-span="2"] .home-wobble {
-  width: 186px;
-  height: 186px;
+  width: 170px;
+  height: 170px;
 }
 
 /* Edit-mode jiggle: ±1.6°, a little quicker than the prototype's 260ms half

@@ -1000,7 +1000,7 @@ export function ProjectsHome({
           )}
           {needle ? (
             <div
-              className="mx-auto grid max-w-[1160px] grid-cols-[repeat(auto-fill,96px)] content-start justify-center gap-x-[26px] gap-y-[18px] px-8 pb-[140px] pt-[18px]"
+              className="mx-auto grid max-w-[1160px] grid-cols-[repeat(auto-fill,96px)] content-start justify-center gap-2.5 px-8 pb-[140px] pt-[18px]"
               aria-label="搜索结果"
             >
               {searchHits.map((session) => projectCell(session, "search"))}
@@ -1008,7 +1008,7 @@ export function ProjectsHome({
           ) : (
             <div
               ref={gridRef}
-              className="relative mx-auto grid min-h-full auto-rows-[minmax(104px,auto)] grid-cols-[repeat(auto-fill,96px)] content-start justify-center gap-x-[26px] gap-y-[18px] px-4 pb-[140px] pt-10 sm:px-8"
+              className="relative mx-auto grid min-h-full auto-rows-[minmax(96px,auto)] grid-cols-[repeat(auto-fill,96px)] content-start justify-center gap-2.5 px-4 pb-[140px] pt-10 sm:px-8"
               style={{ maxWidth: wide ? `min(1160px, calc(100vw - ${SIDEBAR_WIDTH}px))` : 1160 }}
               aria-label="项目主屏"
             >
@@ -1043,7 +1043,7 @@ export function ProjectsHome({
         >
           <div
             ref={folderGridRef}
-            className="grid grid-cols-[repeat(auto-fill,96px)] content-start justify-center gap-x-[26px] gap-y-[18px] p-1"
+            className="grid grid-cols-[repeat(auto-fill,96px)] content-start justify-center gap-2.5 p-1"
           >
             {shownMembers.map((id) => {
               const session = byId.get(id);
@@ -1062,7 +1062,7 @@ export function ProjectsHome({
           rightInset={sidebarInset}
           onBackdrop={() => setArchiveOpen(false)}
         >
-          <div className="grid grid-cols-[repeat(auto-fill,96px)] content-start justify-center gap-x-[26px] gap-y-[18px] p-1">
+          <div className="grid grid-cols-[repeat(auto-fill,96px)] content-start justify-center gap-2.5 p-1">
             {archived.map((session) => projectCell(session, "archive"))}
           </div>
         </HomeOverlay>

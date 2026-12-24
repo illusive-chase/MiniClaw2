@@ -115,13 +115,13 @@ assert.deepEqual(
 }
 
 
-// grid geometry: a project is a 96×104 cell, a folder a 218×226 block with a square tile
+// grid geometry: a project is a 96×96 cell, a folder a 202×202 block with a square tile
 {
-  const cell = { left: 0, top: 0, width: 96, height: 104 };
+  const cell = { left: 0, top: 0, width: 96, height: 96 };
   assert.deepEqual(tileBox(cell), { left: 16, top: 4, width: 64, height: 64 });
   assert.deepEqual(tileCenter(cell), { x: 48, y: 36 });
-  assert.deepEqual(BLOCK, { width: 218, height: 226 });
-  assert.deepEqual(BLOCK_TILE, { left: 16, top: 4, width: 186, height: 186 });
+  assert.deepEqual(BLOCK, { width: 202, height: 202 });
+  assert.deepEqual(BLOCK_TILE, { left: 16, top: 4, width: 170, height: 170 });
   // column and row pitch match, which is what makes the block's tile square
   assert.equal(GRID.cellW + GRID.gapX, GRID.cellH + GRID.gapY);
   // the block's tile spans exactly the four 64px tiles it replaces
@@ -131,7 +131,7 @@ assert.deepEqual(
 
 // hover zones: the tile body merges, the side margins insert, above/below do nothing
 {
-  const cell = { left: 100, top: 0, width: 96, height: 104 };
+  const cell = { left: 100, top: 0, width: 96, height: 96 };
   assert.equal(classifyHover({ x: 148, y: 36 }, cell), "merge", "center");
   assert.equal(classifyHover({ x: 117, y: 5 }, cell), "merge", "just inside the tile corner");
   assert.equal(classifyHover({ x: 110, y: 36 }, cell), "before", "left margin");
@@ -140,8 +140,9 @@ assert.deepEqual(
   // a pending merge survives a tremor just past the tile edge
   assert.equal(classifyHover({ x: 110, y: 36 }, cell, true), "merge");
   assert.equal(classifyHover({ x: 104, y: 36 }, cell, true), "before");
-  const block = { left: 0, top: 0, width: 218, height: 226 };
-  assert.equal(classifyHover({ x: 30, y: 180 }, block), "merge", "a folder's whole tile accepts a drop");
+  const block = { left: 0, top: 0, width: 202, height: 202 };
+  assert.equal(classifyHover({ x: 30, y: 160 }, block), "merge", "a folder's whole tile accepts a drop");
+  assert.equal(classifyHover({ x: 100, y: 185 }, block), null, "a folder's label row");
   assert.equal(classifyHover({ x: 8, y: 100 }, block), "before");
 }
 
@@ -169,14 +170,14 @@ assert.deepEqual(
 
 // dragging a folder block: the index whose layout puts it nearest the ghost
 {
-  const pitch = { x: 122, y: 122 };
+  const pitch = { x: 106, y: 106 };
   const items = [f("g_1", "x", "a"), p("b"), p("c"), p("d"), p("e"), p("f")];
   assert.equal(nearestIndex(items, "f:g_1", 4, { x: 0, y: 0 }), 0);
   // ghost over columns 2–3 of the first row: b and c go first
   assert.equal(nearestIndex(items, "f:g_1", 4, { x: 2 * pitch.x, y: 0 }), 2);
   // hysteresis keeps it put while the ghost is only a little closer elsewhere
-  assert.equal(nearestIndex(items, "f:g_1", 4, { x: 70, y: 0 }), 1);
-  assert.equal(nearestIndex(items, "f:g_1", 4, { x: 70, y: 0 }, 24), 0);
+  assert.equal(nearestIndex(items, "f:g_1", 4, { x: 60, y: 0 }), 1);
+  assert.equal(nearestIndex(items, "f:g_1", 4, { x: 60, y: 0 }, 24), 0);
   assert.equal(nearestIndex(items, "f:g_1", 4, { x: 2 * pitch.x, y: 0 }, 24), 2);
   assert.equal(nearestIndex(items, "f:zz", 4, { x: 0, y: 0 }), -1);
 }
@@ -184,10 +185,10 @@ assert.deepEqual(
 // arrow keys: a 2×2 block is one stop, never skipped
 {
   const box = (col: number, row: number, span = 1) => ({
-    left: col * 122,
-    top: row * 122,
-    width: span === 2 ? 218 : 96,
-    height: span === 2 ? 226 : 104,
+    left: col * 106,
+    top: row * 106,
+    width: span === 2 ? 202 : 96,
+    height: span === 2 ? 202 : 96,
   });
   // 4 columns:  a b c .  /  F F e f  /  F F g .
   const boxes = [box(0, 0), box(1, 0), box(2, 0), box(0, 1, 2), box(2, 1), box(3, 1), box(2, 2)];
