@@ -233,12 +233,16 @@ export function folderBadges(
  * 2×2 block of them, gaps included. Either way the tile sits 16px in from the
  * sides and 4px down, and the bottom 36px hold the label row — so a block's
  * tile covers exactly the four tiles it replaces, and its label lines up with
- * the labels of its second row. */
+ * the labels of its second row.
+ *
+ * The column gap is what keeps that block square: the row pitch is fixed by
+ * the label row (104 + 18), so the column pitch matches it (96 + 26), and the
+ * block's tile comes out 186×186 with all four edges on the grid's lines. */
 
 export type Box = { left: number; top: number; width: number; height: number };
 export type Point = { x: number; y: number };
 
-export const GRID = { cellW: 96, cellH: 104, gapX: 10, gapY: 18 } as const;
+export const GRID = { cellW: 96, cellH: 104, gapX: 26, gapY: 18 } as const;
 const PITCH_X = GRID.cellW + GRID.gapX;
 const PITCH_Y = GRID.cellH + GRID.gapY;
 export const TILE_INSET = { x: 16, top: 4, bottom: 36 } as const;
@@ -257,7 +261,7 @@ export function tileCenter(cell: Box): Point {
   return { x: tile.left + tile.width / 2, y: tile.top + tile.height / 2 };
 }
 
-/** A folder's 2×2 block (202×226) and the tile inside it (170×186). */
+/** A folder's 2×2 block (218×226) and the square tile inside it (186×186). */
 export const BLOCK = { width: GRID.cellW * 2 + GRID.gapX, height: GRID.cellH * 2 + GRID.gapY } as const;
 export const BLOCK_TILE = tileBox({ left: 0, top: 0, ...BLOCK });
 

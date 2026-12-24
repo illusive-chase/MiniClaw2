@@ -25,12 +25,13 @@ export type CornerMark =
   | null;
 
 /* Tile geometry per face size. `block` is a folder's 2×2 slot: its tile spans
- * the four 64px tiles it replaces, gaps included (see `BLOCK_TILE`). */
+ * the four 64px tiles it replaces, gaps included (see `BLOCK_TILE`), and keeps
+ * the single tile's corner radius so the two read as the same family. */
 export type FaceSize = "tile" | "sidebar" | "block";
 const TILE_DIMS: Record<FaceSize, { width: number; height: number; radius: number }> = {
   tile: { width: 64, height: 64, radius: 17 },
   sidebar: { width: 88, height: 88, radius: 23 },
-  block: { width: BLOCK_TILE.width, height: BLOCK_TILE.height, radius: 34 },
+  block: { width: BLOCK_TILE.width, height: BLOCK_TILE.height, radius: 17 },
 };
 
 const RING_OUT = 6;
@@ -146,11 +147,11 @@ export function PressRing({
 }
 
 /* The 3×3 member preview at each face size. `block` is the 64px tile's grid
- * scaled up to the 2×2 slot, centred in its slightly taller tile; `sidebar` is
+ * scaled up to the 2×2 slot's 186px square; `sidebar` is
  * the sidebar header's 88px face. Members fill from the top-left either way. */
 const FOLDER_GRID: Record<Exclude<FaceSize, "tile">, { mini: number; gap: number; radius: number; glyph: number; stroke: number }> = {
   sidebar: { mini: 19, gap: 6, radius: 5, glyph: 13, stroke: 2.6 },
-  block: { mini: 38, gap: 11, radius: 10, glyph: 26, stroke: 2 },
+  block: { mini: 40, gap: 12, radius: 10, glyph: 26, stroke: 2 },
 };
 
 function FolderFace({ members, size }: { members: SessionInfo[]; size: FaceSize }) {
@@ -298,7 +299,7 @@ export function HomeCell({
       onKeyDown={onKeyDown}
       className={
         "home-cell relative select-none rounded-[14px] outline-none focus-visible:shadow-[0_0_0_2px_rgb(var(--brand)/0.55)] "
-        + (span === 2 ? "col-span-2 row-span-2 h-[226px] w-[202px]" : "h-[104px] w-24")
+        + (span === 2 ? "col-span-2 row-span-2 h-[226px] w-[218px]" : "h-[104px] w-24")
       }
       style={{ ["--jiggle-delay" as string]: `${jiggleDelayMs}ms`, ["--home-hold-ms" as string]: `${holdMs}ms` }}
     >
@@ -308,7 +309,7 @@ export function HomeCell({
           <TileFaceView face={face} size={size} />
           <CornerBadge mark={mark} />
         </div>
-        <div className={(span === 2 ? "max-w-[178px]" : "max-w-[94px]") + " flex items-center justify-center gap-[5px] text-[12px] leading-4"}>
+        <div className={(span === 2 ? "max-w-[194px]" : "max-w-[94px]") + " flex items-center justify-center gap-[5px] text-[12px] leading-4"}>
           {running && (
             <i className="home-run-dot inline-block h-1.5 w-1.5 flex-none rounded-full bg-state-running" aria-hidden="true" />
           )}

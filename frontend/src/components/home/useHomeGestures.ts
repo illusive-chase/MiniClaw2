@@ -92,7 +92,7 @@ type Drag = GestureTarget & {
   folderId: string | null;
   offsetX: number;
   offsetY: number;
-  /** The dragged cell's size: 96×104 for a project, 202×226 for a folder. */
+  /** The dragged cell's size: 96×104 for a project, 218×226 for a folder. */
   width: number;
   height: number;
   x: number;

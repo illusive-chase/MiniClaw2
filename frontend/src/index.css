@@ -901,7 +901,7 @@ html.dark .home-folder-tile .home-mini {
 /* A root-grid folder spans 2×2 cells; its tile covers the four 64px tiles it
  * replaces, gaps included (`BLOCK_TILE` in homeLayout.ts). */
 .home-cell[data-span="2"] .home-wobble {
-  width: 170px;
+  width: 186px;
   height: 186px;
 }
 
@@ -933,10 +933,6 @@ html.dark .home-folder-tile .home-mini {
   background: rgb(var(--ink-strong) / 0.08);
   box-shadow: inset 0 0 0 1.5px rgb(var(--ink-strong) / 0.12);
   animation: mc-fade-in var(--dur-quick) var(--ease-out) both;
-}
-.home-cell[data-span="2"][data-merge="true"] .home-wobble::before {
-  inset: -12px;
-  border-radius: 46px;
 }
 .home-cell[data-merge="true"] .home-tile {
   transform: scale(0.9);
