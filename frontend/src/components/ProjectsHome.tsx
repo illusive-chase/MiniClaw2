@@ -21,21 +21,25 @@ import {
 } from "../api";
 import { isHumanBlocked, isUnread } from "../activeNodes";
 import {
+  BLOCK,
+  BLOCK_TILE,
   NO_BADGES,
   commitFolderName,
   dissolve,
   findFolder,
   folderBadges,
   folderOf,
+  indexOfSlot,
   isFolder,
   moveInFolder,
   moveSlot,
   moveToFolder,
+  neighborIndex,
   newFolderId,
   pullOut,
   renameFolder,
-  slotKey,
   wrapInNewFolder,
+  type Direction,
   type SlotBadges,
   type SlotKey,
 } from "../homeLayout";
@@ -482,20 +486,26 @@ export function ProjectsHome({
 
   /* ---- keyboard ---- */
 
-  const keyboardMove = useCallback((slot: string, ctx: CellCtx, step: number) => {
+  /** Alt+arrow: the slot takes the place of the neighbour in that direction. */
+  const keyboardMove = useCallback((slot: string, ctx: CellCtx, toSlot: string) => {
     if (!items) return;
     if (ctx === "folder" && openFolderId) {
-      const folder = findFolder(items, openFolderId);
-      const projectId = slot.slice(2);
-      if (!folder) return;
-      const to = folder.projects.indexOf(projectId) + step;
       const folderId = openFolderId;
-      sync((next) => moveInFolder(next, folderId, projectId, to));
+      const projectId = slot.slice(2);
+      const targetId = toSlot.slice(2);
+      sync((next) => {
+        const folder = findFolder(next, folderId);
+        const to = folder ? folder.projects.indexOf(targetId) : -1;
+        return to < 0 ? next : moveInFolder(next, folderId, projectId, to);
+      });
       return;
     }
     const key = slot as SlotKey;
-    const to = items.findIndex((item) => slotKey(item) === key) + step;
-    sync((next) => moveSlot(next, key, to));
+    const target = toSlot as SlotKey;
+    sync((next) => {
+      const to = indexOfSlot(next, target);
+      return to < 0 ? next : moveSlot(next, key, to);
+    });
   }, [items, openFolderId, sync]);
 
   const onCellKeyDown = useCallback((target: GestureTarget, draggable: boolean, event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -511,25 +521,31 @@ export function ProjectsHome({
       else enterEdit(selectFromSlot(slot));
       return;
     }
-    const directions: Record<string, "l" | "r" | "u" | "d"> = {
-      ArrowLeft: "l", ArrowRight: "r", ArrowUp: "u", ArrowDown: "d",
+    const directions: Record<string, Direction> = {
+      ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down",
     };
     const direction = directions[event.key];
     if (!direction) return;
     event.preventDefault();
     const container = event.currentTarget.parentElement;
     if (!container) return;
+    /* Layout positions, not drawn ones: a slot mid-glide must not mislead. A
+     * 2×2 folder is one stop in every direction. */
     const cells = [...container.querySelectorAll<HTMLElement>(":scope > [data-slot]")];
-    const top = cells[0]?.offsetTop ?? 0;
-    const columns = Math.max(1, cells.findIndex((cell) => cell.offsetTop !== top) === -1
-      ? cells.length
-      : cells.findIndex((cell) => cell.offsetTop !== top));
-    const step = { l: -1, r: 1, u: -columns, d: columns }[direction];
+    const boxes = cells.map((cell) => ({
+      left: cell.offsetLeft,
+      top: cell.offsetTop,
+      width: cell.offsetWidth,
+      height: cell.offsetHeight,
+    }));
+    const from = cells.indexOf(event.currentTarget);
+    const to = neighborIndex(boxes, from, direction);
     if (event.altKey && editing && draggable) {
-      keyboardMove(slot, ctx, step);
+      const toSlot = to >= 0 ? cells[to].dataset.slot : undefined;
+      if (toSlot && !toSlot.startsWith("sys:")) keyboardMove(slot, ctx, toSlot);
       return;
     }
-    cells[cells.indexOf(event.currentTarget) + step]?.focus();
+    if (to >= 0) cells[to].focus();
   }, [activate, editing, enterEdit, keyboardMove, selectFromSlot]);
 
   useEffect(() => {
@@ -614,7 +630,7 @@ export function ProjectsHome({
         ctx={ctx}
         face={{ kind: "project", session }}
         label={displayName(session)}
-        title={`${displayName(session)}\n${parts.join(" · ")}${draggable ? "\n拖动排列；拖到另一个项目上建组" : ""}`}
+        title={`${displayName(session)}\n${parts.join(" · ")}${draggable ? (ctx === "root" ? "\n拖到项目之间排列；停在另一个项目上建组" : "\n拖动排列；拖出面板移出组") : ""}`}
         ariaLabel={`${displayName(session)}，${parts.join(" · ")}`}
         mark={cornerMark(projectBadges, unbound, sync)}
         running={projectBadges.running > 0}
@@ -657,6 +673,7 @@ export function ProjectsHome({
         placeholder={gestures.drag?.slot === slot}
         mergeTarget={gestures.mergeSlot === slot}
         jiggleDelayMs={jiggleDelay(slot)}
+        span={2}
         onPointerDown={(event) => gestures.onPointerDown(target, editing, event)}
         onContextMenu={(event) => onContextMenu(target, event)}
         onKeyDown={(event) => onCellKeyDown(target, editing, event)}
@@ -859,7 +876,7 @@ export function ProjectsHome({
         <div className="flex-1" />
         {editing && (
           <span className="home-sidebar-hint hidden whitespace-nowrap text-[12px] text-ink-muted lg:inline">
-            拖动排列 · 拖到另一个项目上建组 · Esc 完成
+            拖到项目之间排列 · 停在项目上建组 · Esc 完成
           </span>
         )}
         <div className="flex items-center gap-2">
@@ -991,7 +1008,7 @@ export function ProjectsHome({
           ) : (
             <div
               ref={gridRef}
-              className="relative mx-auto grid min-h-full grid-cols-[repeat(auto-fill,96px)] content-start justify-center gap-x-2.5 gap-y-[18px] px-4 pb-[140px] pt-10 sm:px-8"
+              className="relative mx-auto grid min-h-full auto-rows-[minmax(104px,auto)] grid-cols-[repeat(auto-fill,96px)] content-start justify-center gap-x-2.5 gap-y-[18px] px-4 pb-[140px] pt-10 sm:px-8"
               style={{ maxWidth: wide ? `min(1160px, calc(100vw - ${SIDEBAR_WIDTH}px))` : 1160 }}
               aria-label="项目主屏"
             >
@@ -1061,12 +1078,20 @@ export function ProjectsHome({
           data-landing={gestures.landing ? "true" : undefined}
           style={{ transform: gestures.drag.start }}
         >
-          <div className="flex w-24 flex-col items-center pt-1">
-            <div className="home-ghost-lift relative h-16 w-16">
-              <TileFaceView face={ghostFace} />
-              <CornerBadge mark={dragGhostMark} />
+          {ghostFace.kind === "folder" && gestures.drag.ctx === "root" ? (
+            <div className="flex flex-col items-center pt-1" style={{ width: BLOCK.width }}>
+              <div className="home-ghost-lift relative" style={{ width: BLOCK_TILE.width, height: BLOCK_TILE.height }}>
+                <TileFaceView face={ghostFace} size="block" />
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="flex w-24 flex-col items-center pt-1">
+              <div className="home-ghost-lift relative h-16 w-16">
+                <TileFaceView face={ghostFace} />
+                <CornerBadge mark={dragGhostMark} />
+              </div>
+            </div>
+          )}
         </div>
       )}
 

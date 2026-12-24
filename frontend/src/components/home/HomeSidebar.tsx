@@ -292,7 +292,7 @@ function FolderSidebar({
   return (
     <>
       <div className="flex flex-col items-center gap-2.5 pb-[18px] pt-1.5" aria-hidden="true">
-        <TileFaceView face={{ kind: "folder", folder, members }} large />
+        <TileFaceView face={{ kind: "folder", folder, members }} size="sidebar" />
         <div className="max-w-full truncate text-[14px] font-semibold text-ink-strong">
           {folder.name.trim() || "未命名组"}
         </div>

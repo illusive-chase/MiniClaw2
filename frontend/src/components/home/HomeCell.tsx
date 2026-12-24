@@ -3,6 +3,7 @@ import { Archive, CloudOff } from "lucide-react";
 
 import type { HomeFolder, SessionInfo } from "../../types";
 import { glyphDef, hueTextClass } from "../../projectIcons";
+import { BLOCK_TILE } from "../../homeLayout";
 import { prefersReducedMotion } from "../../motion";
 import { ProjectGlyph } from "../ProjectGlyph";
 
@@ -23,11 +24,29 @@ export type CornerMark =
   | { kind: "unsynced" }
   | null;
 
-/* A rounded square 6px outside the 64px tile, stroked from 12 o'clock
+/* Tile geometry per face size. `block` is a folder's 2×2 slot: its tile spans
+ * the four 64px tiles it replaces, gaps included (see `BLOCK_TILE`). */
+export type FaceSize = "tile" | "sidebar" | "block";
+const TILE_DIMS: Record<FaceSize, { width: number; height: number; radius: number }> = {
+  tile: { width: 64, height: 64, radius: 17 },
+  sidebar: { width: 88, height: 88, radius: 23 },
+  block: { width: BLOCK_TILE.width, height: BLOCK_TILE.height, radius: 34 },
+};
+
+const RING_OUT = 6;
+const RING_STROKE = 2.5;
+
+/* A rounded rectangle RING_OUT px outside the tile, stroked from 12 o'clock
  * clockwise. `pathLength=1` lets the dash math run on 0..1 progress. */
-const RING_PATH =
-  "M38 1.25H53A21.75 21.75 0 0 1 74.75 23V53A21.75 21.75 0 0 1 53 74.75H23"
-  + "A21.75 21.75 0 0 1 1.25 53V23A21.75 21.75 0 0 1 23 1.25Z";
+function ringPath(width: number, height: number, radius: number): string {
+  const w = width + 2 * RING_OUT;
+  const h = height + 2 * RING_OUT;
+  const s = RING_STROKE / 2;
+  const r = radius + RING_OUT - s;
+  const arc = `A${r} ${r} 0 0 1`;
+  return `M${w / 2} ${s}H${w - s - r}${arc} ${w - s} ${s + r}V${h - s - r}${arc} ${w - s - r} ${h - s}`
+    + `H${s + r}${arc} ${s} ${h - s - r}V${s + r}${arc} ${s + r} ${s}Z`;
+}
 
 const EASE_IN = "cubic-bezier(0.4, 0, 1, 1)";
 const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)";
@@ -41,7 +60,15 @@ const EASE_SPRING = "cubic-bezier(0.34, 1.36, 0.64, 1)";
  * of jumping to empty, and an armed ring can become the selection ring
  * without being redrawn.
  */
-export function PressRing({ phase, holdMs }: { phase: RingPhase; holdMs: number }) {
+export function PressRing({
+  phase,
+  holdMs,
+  size = "tile",
+}: {
+  phase: RingPhase;
+  holdMs: number;
+  size?: FaceSize;
+}) {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const pathRef = useRef<SVGPathElement | null>(null);
   const fill = useRef<Animation | null>(null);
@@ -96,26 +123,70 @@ export function PressRing({ phase, holdMs }: { phase: RingPhase; holdMs: number 
   }, [phase, holdMs]);
 
   if (phase === "idle") return null;
+  const dims = TILE_DIMS[size];
+  const width = dims.width + 2 * RING_OUT;
+  const height = dims.height + 2 * RING_OUT;
   return (
-    <svg ref={svgRef} className="home-ring" viewBox="0 0 76 76" aria-hidden="true">
-      <path ref={pathRef} d={RING_PATH} pathLength={1} strokeDasharray="1" strokeDashoffset="1" />
+    <svg
+      ref={svgRef}
+      className="home-ring"
+      viewBox={`0 0 ${width} ${height}`}
+      style={{ width, height }}
+      aria-hidden="true"
+    >
+      <path
+        ref={pathRef}
+        d={ringPath(dims.width, dims.height, dims.radius)}
+        pathLength={1}
+        strokeDasharray="1"
+        strokeDashoffset="1"
+      />
     </svg>
   );
 }
 
-function FolderFace({ members, large = false }: { members: SessionInfo[]; large?: boolean }) {
-  const mini = large ? 19 : 14;
+/* The 3×3 member preview at each face size. `block` is the 64px tile's grid
+ * scaled up to the 2×2 slot, centred in its slightly taller tile; `sidebar` is
+ * the sidebar header's 88px face. Members fill from the top-left either way. */
+const FOLDER_GRID: Record<Exclude<FaceSize, "tile">, { mini: number; gap: number; radius: number; glyph: number; stroke: number }> = {
+  sidebar: { mini: 19, gap: 6, radius: 5, glyph: 13, stroke: 2.6 },
+  block: { mini: 38, gap: 11, radius: 10, glyph: 26, stroke: 2 },
+};
+
+function FolderFace({ members, size }: { members: SessionInfo[]; size: FaceSize }) {
+  const dims = TILE_DIMS[size];
+  const grid = size === "tile" ? null : FOLDER_GRID[size];
   return (
     <span
       aria-hidden="true"
-      className={`home-tile home-folder-tile flex-none ${large ? "h-[88px] w-[88px] rounded-[23px]" : "h-16 w-16 rounded-[17px]"}`}
-      style={large ? { gridTemplateColumns: "repeat(3, 19px)", gridAutoRows: "19px", gap: 6, padding: 10 } : undefined}
+      className="home-tile home-folder-tile flex-none"
+      style={{
+        width: dims.width,
+        height: dims.height,
+        borderRadius: dims.radius,
+        ...(grid && {
+          gridTemplateColumns: `repeat(3, ${grid.mini}px)`,
+          gridTemplateRows: `repeat(3, ${grid.mini}px)`,
+          gridAutoRows: grid.mini,
+          gap: grid.gap,
+          padding: 0,
+          alignContent: "center",
+        }),
+      }}
     >
       {members.slice(0, 9).map((session) => {
         const Glyph = glyphDef(session.icon.glyph).icon;
         return (
-          <span key={session.id} className="home-mini" style={large ? { width: mini, height: mini, borderRadius: 5 } : undefined}>
-            <Glyph size={large ? 13 : 10} strokeWidth={2.6} className={hueTextClass(session.icon.hue)} />
+          <span
+            key={session.id}
+            className="home-mini"
+            style={grid ? { width: grid.mini, height: grid.mini, borderRadius: grid.radius } : undefined}
+          >
+            <Glyph
+              size={grid ? grid.glyph : 10}
+              strokeWidth={grid ? grid.stroke : 2.6}
+              className={hueTextClass(session.icon.hue)}
+            />
           </span>
         );
       })}
@@ -123,9 +194,9 @@ function FolderFace({ members, large = false }: { members: SessionInfo[]; large?
   );
 }
 
-export function TileFaceView({ face, large = false }: { face: TileFace; large?: boolean }) {
-  if (face.kind === "project") return <ProjectGlyph icon={face.session.icon} size={large ? 88 : 64} />;
-  if (face.kind === "folder") return <FolderFace members={face.members} large={large} />;
+export function TileFaceView({ face, size = "tile" }: { face: TileFace; size?: FaceSize }) {
+  if (face.kind === "project") return <ProjectGlyph icon={face.session.icon} size={size === "sidebar" ? 88 : 64} />;
+  if (face.kind === "folder") return <FolderFace members={face.members} size={size} />;
   return (
     <span aria-hidden="true" className="home-tile home-system-tile h-16 w-16 flex-none rounded-[17px]">
       <Archive size={26} strokeWidth={1.7} />
@@ -172,6 +243,8 @@ export type HomeCellProps = {
   placeholder: boolean;
   mergeTarget: boolean;
   jiggleDelayMs: number;
+  /** 2 for a folder on the root grid: a 2×2 block instead of one cell. */
+  span?: 1 | 2;
   onPointerDown: (event: PointerEvent<HTMLDivElement>) => void;
   onContextMenu: (event: MouseEvent<HTMLDivElement>) => void;
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
@@ -199,11 +272,13 @@ export function HomeCell({
   placeholder,
   mergeTarget,
   jiggleDelayMs,
+  span = 1,
   onPointerDown,
   onContextMenu,
   onKeyDown,
 }: HomeCellProps) {
   const press = ring === "pressing" || ring === "armed" ? ring : undefined;
+  const size: FaceSize = span === 2 ? "block" : "tile";
   return (
     <div
       data-slot={slot}
@@ -213,6 +288,7 @@ export function HomeCell({
       data-placeholder={placeholder ? "true" : undefined}
       data-merge={mergeTarget ? "true" : undefined}
       data-press={press}
+      data-span={span === 2 ? "2" : undefined}
       role="button"
       tabIndex={0}
       aria-label={ariaLabel}
@@ -220,16 +296,19 @@ export function HomeCell({
       onPointerDown={onPointerDown}
       onContextMenu={onContextMenu}
       onKeyDown={onKeyDown}
-      className="home-cell relative h-[104px] w-24 select-none rounded-[14px] outline-none focus-visible:shadow-[0_0_0_2px_rgb(var(--brand)/0.55)]"
+      className={
+        "home-cell relative select-none rounded-[14px] outline-none focus-visible:shadow-[0_0_0_2px_rgb(var(--brand)/0.55)] "
+        + (span === 2 ? "col-span-2 row-span-2 h-[226px] w-[202px]" : "h-[104px] w-24")
+      }
       style={{ ["--jiggle-delay" as string]: `${jiggleDelayMs}ms`, ["--home-hold-ms" as string]: `${holdMs}ms` }}
     >
       <div className="home-pop flex flex-col items-center gap-2 pt-1">
         <div className="home-wobble">
-          <PressRing phase={ring} holdMs={holdMs} />
-          <TileFaceView face={face} />
+          <PressRing phase={ring} holdMs={holdMs} size={size} />
+          <TileFaceView face={face} size={size} />
           <CornerBadge mark={mark} />
         </div>
-        <div className="flex max-w-[94px] items-center justify-center gap-[5px] text-[12px] leading-4">
+        <div className={(span === 2 ? "max-w-[178px]" : "max-w-[94px]") + " flex items-center justify-center gap-[5px] text-[12px] leading-4"}>
           {running && (
             <i className="home-run-dot inline-block h-1.5 w-1.5 flex-none rounded-full bg-state-running" aria-hidden="true" />
           )}
