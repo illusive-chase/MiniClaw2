@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -25,6 +25,7 @@ import {
   type TimelineNode,
   type TimelineSnapshot,
 } from "../../timeline";
+import { transitiveReduceNodeEdges } from "../../timelineLayout";
 import type { NodeDetail } from "../../types";
 import { ProjectGlyph } from "../ProjectGlyph";
 
@@ -81,7 +82,7 @@ export function panelNodeOf(subject: PanelSubject): { projectId: string; nodeId:
 export function TimelinePanel(props: Props) {
   const { subject, onClose, onBack } = props;
   const title = subject ? TITLES[subject.kind] : "";
-  const canGoBack = subject?.kind === "node" && !!subject.from;
+  const canGoBack = (subject?.kind === "node" || subject?.kind === "plan") && !!subject.from;
   return (
     <aside
       className="home-sidebar absolute bottom-0 right-0 top-0 z-40 flex w-full flex-col border-l border-line bg-surface-raised shadow-[-12px_0_32px_rgb(var(--shadow)/0.08)] min-[720px]:w-[360px]"
@@ -137,7 +138,7 @@ function laneOf(row: ProjectRow | null, node: TimelineNode | null): LaneInfo | n
 
 /* ---- Project Info ---- */
 
-function ProjectInfo({ snapshot, projectId, onOpenCanvas, onExitHighlight, onHideLane, onShowLane }: Props & { projectId: string }) {
+function ProjectInfo({ snapshot, projectId, onOpenCanvas, onExitHighlight, onHideLane, onShowLane, onOpenPlan }: Props & { projectId: string }) {
   const row = rowOf(snapshot, projectId);
   if (!row) return <div className="pt-10 text-center text-[12.5px] text-ink-muted">这个项目已不在时间线上。</div>;
   const waiting = row.nodes.filter((node) => isWaitingState(node.state)).length;
@@ -203,12 +204,17 @@ function ProjectInfo({ snapshot, projectId, onOpenCanvas, onExitHighlight, onHid
           <div className="mb-1.5 text-[11.5px] font-semibold text-ink-strong">计划概览</div>
           <div className="mb-5 space-y-1">
             {plans.map((plan) => (
-              <div key={plan.id} className="flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-surface-sunken">
+              <button
+                key={plan.id}
+                type="button"
+                onClick={() => onOpenPlan(plan.id, { kind: "project", projectId })}
+                className="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-surface-sunken"
+              >
                 <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink">{plan.title}</span>
                 <span className="flex-none text-[11px] tabular-nums text-ink-subtle">
                   {formatDay(plan.date_start)}–{formatDay(plan.date_end)} · {plan.node_ids.length} 个节点
                 </span>
-              </div>
+              </button>
             ))}
           </div>
         </>
@@ -251,11 +257,19 @@ function PlanEditor({
   const [body, setBody] = useState(plan?.body ?? "");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setTitle(plan?.title ?? "");
     setBody(plan?.body ?? "");
   }, [plan?.updated_at]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (plan?.title === "新计划" && titleInputRef.current) {
+      titleInputRef.current.focus({ preventScroll: true });
+      titleInputRef.current.select();
+    }
+  }, [plan?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const row = rowOf(snapshot, plan?.project_id ?? null);
   const projectPlans = useMemo(
@@ -289,6 +303,7 @@ function PlanEditor({
     <div className="home-sidebar-swap">
       <Field label="标题">
         <input
+          ref={titleInputRef}
           className={INPUT}
           value={title}
           maxLength={200}
@@ -326,7 +341,12 @@ function PlanEditor({
             onChange={(event) => {
               const value = event.target.value;
               if (!value) return;
-              save({ date_start: value, date_end: value > plan.date_end ? value : plan.date_end });
+              const nextEnd = value > plan.date_end ? value : plan.date_end;
+              const kept = plan.node_ids.filter((id) => {
+                const n = nodeOf(row, id);
+                return !n || (n.day >= value && n.day <= nextEnd);
+              });
+              save({ date_start: value, date_end: nextEnd, node_ids: kept });
             }}
           />
         </Field>
@@ -337,7 +357,16 @@ function PlanEditor({
             value={plan.date_end}
             min={plan.date_start}
             disabled={busy}
-            onChange={(event) => event.target.value && save({ date_end: event.target.value < plan.date_start ? plan.date_start : event.target.value })}
+            onChange={(event) => {
+              const value = event.target.value;
+              if (!value) return;
+              const nextEnd = value < plan.date_start ? plan.date_start : value;
+              const kept = plan.node_ids.filter((id) => {
+                const n = nodeOf(row, id);
+                return !n || (n.day >= plan.date_start && n.day <= nextEnd);
+              });
+              save({ date_end: nextEnd, node_ids: kept });
+            }}
           />
         </Field>
       </div>
@@ -542,14 +571,24 @@ function NodeDetailView({
     };
   }, [projectId, nodeId]);
 
+  const reducedEdges = useMemo(
+    () => (row ? transitiveReduceNodeEdges(row.nodes) : []),
+    [row],
+  );
   if (!node || !row) {
     return <div className="pt-10 text-center text-[12.5px] text-ink-muted">这个节点已不在时间线上。</div>;
   }
   const lane = laneOf(row, node);
   const color = laneColorValue(node.lane_color, node.planspace_id);
   const dirty = draft !== node.user_preview;
-  const upstream = [...new Set([...node.deps, ...node.resumes])];
-  const downstream = row.nodes.filter((other) => [...other.deps, ...other.resumes].includes(nodeId));
+  const upstream = reducedEdges.filter((edge) => edge.to === nodeId).map((edge) => edge.from);
+  const downstream = reducedEdges
+    .filter((edge) => edge.from === nodeId)
+    .map((edge) => nodeOf(row, edge.to))
+    .filter((other): other is TimelineNode => other !== null);
+  const eligiblePlans = plans.filter(
+    (plan) => plan.id === currentPlan?.id || (plan.date_start <= node.day && node.day <= plan.date_end),
+  );
   const started = node.started_at ?? detail?.started_at ?? null;
   const finished = node.finished_at ?? detail?.finished_at ?? null;
   const duration = started && finished ? Math.max(0, finished - started) : null;
@@ -607,7 +646,7 @@ function NodeDetailView({
       <Field label="所属计划">
         <select className={INPUT} value={currentPlan?.id ?? ""} disabled={busy} onChange={(event) => switchPlan(event.target.value)}>
           <option value="">未绑定</option>
-          {plans.map((plan) => (
+          {eligiblePlans.map((plan) => (
             <option key={plan.id} value={plan.id}>{plan.title}</option>
           ))}
         </select>

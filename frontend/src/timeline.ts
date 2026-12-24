@@ -228,6 +228,14 @@ export function todayKey(): string {
 
 const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
 
+export function weekdayIndex(key: string): number {
+  return fromDayKey(key).getDay();
+}
+
+export function weekdayLabel(key: string): string {
+  return `周${WEEKDAYS[fromDayKey(key).getDay()]}`;
+}
+
 export function formatDay(key: string, withWeekday = false): string {
   const date = fromDayKey(key);
   const base = `${date.getMonth() + 1}月${date.getDate()}日`;
